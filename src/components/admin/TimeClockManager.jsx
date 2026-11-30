@@ -5,6 +5,7 @@ import { supabase } from '../../services/supabase';
 import { useAuth } from '../../context/AuthContext';
 import { MONITOR_EMAILS } from '../../utils/staff';
 import { toast, confirmDialog } from '../../utils/notify';
+import { esSalidaOlvido, textoOlvido } from '../../utils/dudaFichaje';
 
 // CONTROL HORARIO (admin): toda la información del control de horas del
 // personal a partir de sus fichajes (hora del SERVIDOR + GPS + firma).
@@ -372,6 +373,13 @@ export default function TimeClockManager() {
         if (f.tipo === 'entrada') {
           if (abiertos[f.user_id]) jor.push({ userId: f.user_id, fecha: ymdDe(abiertos[f.user_id].fichado_at), entrada: abiertos[f.user_id], salida: null, ms: 0, abierta: true });
           abiertos[f.user_id] = f;
+        } else if (abiertos[f.user_id] && esSalidaOlvido(f)) {
+          // Salida de «no fiché la entrada»: no cierra la entrada que hubiera
+          // abierta (podría ser de otro día). Las dos quedan para apuntar a mano.
+          const ent = abiertos[f.user_id];
+          delete abiertos[f.user_id];
+          jor.push({ userId: ent.user_id, fecha: ymdDe(ent.fichado_at), entrada: ent, salida: null, ms: 0, abierta: true });
+          jor.push({ userId: f.user_id, fecha: ymdDe(f.fichado_at), entrada: null, salida: f, ms: 0 });
         } else if (abiertos[f.user_id]) {
           const ent = abiertos[f.user_id];
           delete abiertos[f.user_id];
@@ -609,6 +617,8 @@ export default function TimeClockManager() {
             const ubic = mapsUrl(j.entrada) || mapsUrl(j.salida);
             const esManual = Boolean(j.entrada?.manual || j.salida?.manual);
             const notaManual = j.entrada?.nota || j.salida?.nota || '';
+            // Lo que dijo el trabajador al fichar («se me olvidó…»): hay que apuntar la firma que falta
+            const avisoOlvido = textoOlvido(j.entrada) || textoOlvido(j.salida);
             return (
               <div key={i} style={{ background: 'white', borderRadius: '0.95rem', border: `1.5px solid ${j.abierta ? '#FDE68A' : '#E2E8F0'}`, padding: '0.85rem 1rem' }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem', flexWrap: 'wrap' }}>
@@ -684,6 +694,9 @@ export default function TimeClockManager() {
                   ))}
                   {esManual && (
                     <span style={chip('#FFFBEB', '#FDE68A', '#B45309')}>✍️ Añadido por admin{notaManual ? ` · ${notaManual}` : ''}</span>
+                  )}
+                  {avisoOlvido && (
+                    <span style={{ ...chip('#FFF7ED', '#FED7AA', '#C2410C'), whiteSpace: 'normal' }}>⚠️ Al fichar: {avisoOlvido}</span>
                   )}
                   {ubic ? (
                     <a href={ubic} target="_blank" rel="noopener noreferrer" style={{ ...chip('#EFF6FF', '#BFDBFE', '#1D4ED8'), textDecoration: 'none', cursor: 'pointer' }}>
