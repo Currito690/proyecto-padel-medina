@@ -280,7 +280,7 @@ const estilos = `
   .inicio-pasos li { margin-bottom: 0.45rem; }
   .inicio-pasos strong { color: #0F172A; }
   .inicio-tiendas { display: flex; flex-wrap: wrap; gap: 0.6rem; }
-  .inicio-tienda { display: inline-flex; align-items: center; gap: 0.6rem; min-height: 52px; padding: 0 1.2rem; border-radius: 0.875rem; background: #0F172A; color: white; text-decoration: none; }
+  .inicio-tienda { display: inline-flex; align-items: center; gap: 0.6rem; min-height: 52px; min-width: 10.5rem; padding: 0 1.2rem; border-radius: 0.875rem; background: #0F172A; color: white; text-decoration: none; }
   .inicio-tienda span { display: flex; flex-direction: column; font-weight: 800; font-size: 1.05rem; line-height: 1.1; }
   .inicio-tienda small { font-weight: 500; font-size: 0.68rem; opacity: 0.8; }
   .inicio-contacto { display: flex; flex-wrap: wrap; gap: 0.5rem; }
