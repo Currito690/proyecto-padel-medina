@@ -11,6 +11,7 @@ import { normalizeScheduleConfig, DEFAULT_SCHEDULE_CONFIG } from '../utils/sched
 // mientras cargan se muestran los valores de siempre.
 
 const URL_PLAY = 'https://play.google.com/store/apps/details?id=com.padelmedina.app';
+const URL_APP_STORE = 'https://apps.apple.com/es/app/padel-medina/id6822767634';
 const URL_MAPA = 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent('Padel Medina, Calle Alemania 4, 11170 Medina Sidonia, Cádiz');
 const WHATSAPP = 'https://wa.me/' + TITULAR.telefono.replace(/\D/g, '');
 
@@ -195,11 +196,17 @@ const Inicio = () => {
 
         <section className="inicio-bloque">
           <h2>Descarga la app</h2>
-          <p>Reserva desde el móvil, mira tus pistas y recibe un aviso unas horas antes de jugar.</p>
-          <a href={URL_PLAY} className="inicio-tienda" rel="noopener">
-            <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M3.6 1.8c-.3.3-.5.8-.5 1.4v17.6c0 .6.2 1.1.5 1.4l9.8-10.2L3.6 1.8zm11.1 11.5 2.8 2.9-11.6 6.6 8.8-9.5zm0-2.6L5.9 1.2l11.6 6.6-2.8 2.9zm3.9-1.7 3.1 1.8c.9.5.9 1.9 0 2.4l-3.1 1.8-3.1-3 3.1-3z" /></svg>
-            <span><small>Disponible en</small>Google Play</span>
-          </a>
+          <p>Para Android y iPhone: reserva desde el móvil, mira tus pistas y recibe un aviso unas horas antes de jugar.</p>
+          <div className="inicio-tiendas">
+            <a href={URL_PLAY} className="inicio-tienda" rel="noopener">
+              <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M3.6 1.8c-.3.3-.5.8-.5 1.4v17.6c0 .6.2 1.1.5 1.4l9.8-10.2L3.6 1.8zm11.1 11.5 2.8 2.9-11.6 6.6 8.8-9.5zm0-2.6L5.9 1.2l11.6 6.6-2.8 2.9zm3.9-1.7 3.1 1.8c.9.5.9 1.9 0 2.4l-3.1 1.8-3.1-3 3.1-3z" /></svg>
+              <span><small>Disponible en</small>Google Play</span>
+            </a>
+            <a href={URL_APP_STORE} className="inicio-tienda" rel="noopener">
+              <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701" /></svg>
+              <span><small>Disponible en el</small>App Store</span>
+            </a>
+          </div>
         </section>
 
         <section className="inicio-bloque" id="donde-estamos">
@@ -272,6 +279,7 @@ const estilos = `
   .inicio-pasos { margin: 0 0 0.75rem; padding-left: 1.25rem; color: #475569; font-size: 0.92rem; line-height: 1.55; }
   .inicio-pasos li { margin-bottom: 0.45rem; }
   .inicio-pasos strong { color: #0F172A; }
+  .inicio-tiendas { display: flex; flex-wrap: wrap; gap: 0.6rem; }
   .inicio-tienda { display: inline-flex; align-items: center; gap: 0.6rem; min-height: 52px; padding: 0 1.2rem; border-radius: 0.875rem; background: #0F172A; color: white; text-decoration: none; }
   .inicio-tienda span { display: flex; flex-direction: column; font-weight: 800; font-size: 1.05rem; line-height: 1.1; }
   .inicio-tienda small { font-weight: 500; font-size: 0.68rem; opacity: 0.8; }
