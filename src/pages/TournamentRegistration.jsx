@@ -5,6 +5,8 @@ import { toast, confirmDialog } from '../utils/notify';
 import { toTitleCase } from '../utils/names';
 import { serverNowMs } from '../utils/serverTime';
 import { urlsVueltaRedsys, enviarARedsys } from '../utils/redsysPay';
+import { maxHorasNoPuede, textoPasaDelMaximo } from '../utils/limiteHoras';
+import { esInscripcionIndividual } from '../utils/mixing';
 
 const HOURS = [
   '00:00','01:00','02:00','03:00','04:00','05:00','06:00','07:00','08:00','09:00','10:00','11:00',
@@ -346,6 +348,25 @@ export default function TournamentRegistration() {
   const feeEnabled = !!tournament?.config?.registrationFeeEnabled;
   const feeAmount = parseFloat(tournament?.config?.registrationFeeAmount || 0);
 
+  // INSCRIPCIÓN INDIVIDUAL («mixing», 7/12/2026): con config.registrationMode
+  // = 'individual' cada jugador se apunta SOLO y el club forma después las
+  // parejas en el panel. Se guarda en otra tabla
+  // (tournament_individual_registrations, migración 20261207100100) y la
+  // cuota solo se paga en el club: el pago con tarjeta cobra la de una pareja.
+  const individual = esInscripcionIndividual(tournament?.config);
+
+  // MÁXIMO DE HORAS «NO PUEDE» (7/12/2026): el admin puede limitar cuántas
+  // horas marca una pareja como «no podemos jugar». Si marca más, no puede
+  // inscribirse en el torneo. Vacío o menor que 1 = sin límite. La base de
+  // datos lo vuelve a comprobar (error PM422, ver utils/limiteHoras.js).
+  const maxNoPuede = maxHorasNoPuede(tournament?.config);
+  // Horas «no puede» que se guardarían de verdad: las celdas marcadas dentro
+  // del horario de cada día, contadas igual que al montar unavailable_times.
+  const horasNoPuede = availChoice === 'some'
+    ? activeDays.reduce((n, day) => n + getHoursForDay(day).filter(h => gridBlockedSlots.has(`${day} ${h}`)).length, 0)
+    : 0;
+  const pasaDelMaximo = maxNoPuede != null && horasNoPuede > maxNoPuede;
+
   const handleSubmit = async (e) => {
     e.preventDefault();
     // Anti doble-click DURO: lock + setLoading se ponen ANTES de cualquier
@@ -364,28 +385,50 @@ export default function TournamentRegistration() {
       setLoading(false);
     };
 
-    if (!p1Name || !p2Name || !cat) {
-      toast('Introduce el nombre de ambos jugadores y la categoría.');
-      return releaseLock();
-    }
-    if (!p1Phone || !p2Phone) {
-      toast('El teléfono de ambos jugadores es obligatorio.');
-      return releaseLock();
-    }
-    // Mínimo un correo válido en la pareja para poder enviar la confirmación
-    // del admin. Da igual si es del J1 o del J2; si están los dos, mejor.
     const emailRe = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     const e1 = (p1Email || '').trim();
     const e2 = (p2Email || '').trim();
-    if (!e1 && !e2) {
-      toast('Indica al menos un correo (de J1 o J2). Lo necesitamos para avisaros cuando el club confirme la pareja.');
-      return releaseLock();
-    }
-    if (e1 && !emailRe.test(e1)) { toast('El correo del Jugador 1 no es válido.', 'error'); return releaseLock(); }
-    if (e2 && !emailRe.test(e2)) { toast('El correo del Jugador 2 no es válido.', 'error'); return releaseLock(); }
-    if (giftIsShirt && (!p1Size || !p2Size)) {
-      toast('Indica la talla de camiseta de cada jugador.');
-      return releaseLock();
+    if (individual) {
+      // Un solo jugador: nombre, teléfono y correo obligatorios (el correo es
+      // por donde se entera de la inscripción y del cuadro con su pareja).
+      if (!p1Name || !cat) {
+        toast('Introduce tu nombre y la categoría.');
+        return releaseLock();
+      }
+      if (!p1Phone) {
+        toast('El teléfono es obligatorio.');
+        return releaseLock();
+      }
+      if (!e1) {
+        toast('Indica tu correo. Lo necesitamos para avisarte de la inscripción y del cuadro.');
+        return releaseLock();
+      }
+      if (!emailRe.test(e1)) { toast('El correo no es válido.', 'error'); return releaseLock(); }
+      if (giftIsShirt && !p1Size) {
+        toast('Indica tu talla de camiseta.');
+        return releaseLock();
+      }
+    } else {
+      if (!p1Name || !p2Name || !cat) {
+        toast('Introduce el nombre de ambos jugadores y la categoría.');
+        return releaseLock();
+      }
+      if (!p1Phone || !p2Phone) {
+        toast('El teléfono de ambos jugadores es obligatorio.');
+        return releaseLock();
+      }
+      // Mínimo un correo válido en la pareja para poder enviar la confirmación
+      // del admin. Da igual si es del J1 o del J2; si están los dos, mejor.
+      if (!e1 && !e2) {
+        toast('Indica al menos un correo (de J1 o J2). Lo necesitamos para avisaros cuando el club confirme la pareja.');
+        return releaseLock();
+      }
+      if (e1 && !emailRe.test(e1)) { toast('El correo del Jugador 1 no es válido.', 'error'); return releaseLock(); }
+      if (e2 && !emailRe.test(e2)) { toast('El correo del Jugador 2 no es válido.', 'error'); return releaseLock(); }
+      if (giftIsShirt && (!p1Size || !p2Size)) {
+        toast('Indica la talla de camiseta de cada jugador.');
+        return releaseLock();
+      }
     }
     // La disponibilidad es obligatoria: o «a cualquier hora» o la rejilla con
     // al menos una hora marcada. Si no, el programador trabaja a ciegas.
@@ -393,12 +436,21 @@ export default function TournamentRegistration() {
       try { availSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch { /* sin scroll */ }
     };
     if (!availChoice) {
-      toast('Indica vuestra disponibilidad: «Podemos jugar a cualquier hora» o marcad las horas en las que NO podéis.', 'error');
+      toast(individual
+        ? 'Indica tu disponibilidad: «Puedo jugar a cualquier hora» o marca las horas en las que NO puedes.'
+        : 'Indica vuestra disponibilidad: «Podemos jugar a cualquier hora» o marcad las horas en las que NO podéis.', 'error');
       irADisponibilidad();
       return releaseLock();
     }
     if (availChoice === 'some' && gridBlockedSlots.size === 0) {
-      toast('Marcad en la rejilla al menos una hora en la que NO podéis jugar, o elegid «Podemos jugar a cualquier hora».', 'error');
+      toast(individual
+        ? 'Marca en la rejilla al menos una hora en la que NO puedes jugar, o elige «Puedo jugar a cualquier hora».'
+        : 'Marcad en la rejilla al menos una hora en la que NO podéis jugar, o elegid «Podemos jugar a cualquier hora».', 'error');
+      irADisponibilidad();
+      return releaseLock();
+    }
+    if (pasaDelMaximo) {
+      toast(textoPasaDelMaximo(horasNoPuede, maxNoPuede, individual), 'error', 9000);
       irADisponibilidad();
       return releaseLock();
     }
@@ -406,7 +458,9 @@ export default function TournamentRegistration() {
     // que ensucian el cuadro y rompen la detección de duplicados.
     const p1NameNorm = toTitleCase(p1Name);
     const p2NameNorm = toTitleCase(p2Name);
-    const finalCategory = dualCategory && cat2 && cat2 !== cat ? `${cat} y ${cat2}` : cat;
+    // El jugador suelto se apunta a una sola categoría (si quiere dos, se
+    // apunta dos veces).
+    const finalCategory = !individual && dualCategory && cat2 && cat2 !== cat ? `${cat} y ${cat2}` : cat;
 
     // Re-comprobamos el plazo contra la BBDD justo antes de insertar: una
     // pestaña abierta antes del cierre (manual, por fecha o por publicar el
@@ -434,6 +488,27 @@ export default function TournamentRegistration() {
           setTournament(t => (t ? { ...t, config: { ...t.config, ...cfg, registrationClosed: true } } : t));
           return releaseLock();
         }
+        // El club ha podido cambiar el tipo de inscripción (parejas ↔
+        // individual) con el formulario abierto: se enseña el de ahora y se
+        // pide repasar, porque cambian los datos que hacen falta.
+        if (esInscripcionIndividual(cfg) !== individual) {
+          setTournament(t => (t ? { ...t, config: { ...t.config, registrationMode: cfg.registrationMode ?? null } } : t));
+          toast(esInscripcionIndividual(cfg)
+            ? 'El club ha cambiado este torneo a inscripción individual: cada jugador se apunta solo. Revisa el formulario y vuelve a enviarlo.'
+            : 'El club ha cambiado este torneo a inscripción por parejas. Revisa el formulario y vuelve a enviarlo.', 'info', 9000);
+          return releaseLock();
+        }
+        // El admin ha podido poner o cambiar el máximo de horas «no puede»
+        // con el formulario abierto: se enseña el de ahora y se mira con él.
+        const maxAhora = maxHorasNoPuede(cfg);
+        if (maxAhora !== maxNoPuede) {
+          setTournament(t => (t ? { ...t, config: { ...t.config, maxUnavailableHours: cfg.maxUnavailableHours ?? null } } : t));
+        }
+        if (maxAhora != null && horasNoPuede > maxAhora) {
+          toast(textoPasaDelMaximo(horasNoPuede, maxAhora, individual), 'error', 9000);
+          irADisponibilidad();
+          return releaseLock();
+        }
       }
     } catch (chkErr) {
       console.warn('No se pudo re-comprobar el plazo antes de inscribir:', chkErr);
@@ -454,8 +529,9 @@ export default function TournamentRegistration() {
 
     const paymentStatus = feeEnabled && feeAmount > 0 ? 'pending' : 'not_required';
     const totalFee = feeEnabled && feeAmount > 0 ? feeAmount * 2 : 0; // por pareja = 2 jugadores
-    // Método elegido por el jugador (solo si hay fee): 'card' o 'club'.
-    const chosenMethod = (feeEnabled && feeAmount > 0) ? paymentChoice : null;
+    // Método elegido por el jugador (solo si hay fee): 'card' o 'club'. El
+    // jugador suelto solo paga en el club: nunca va a la pasarela.
+    const chosenMethod = (feeEnabled && feeAmount > 0) ? (individual ? 'club' : paymentChoice) : null;
 
     // Generamos el UUID en el cliente para no necesitar SELECT después del
     // INSERT (los clientes no-admin no tienen policy SELECT sobre la tabla).
@@ -472,41 +548,92 @@ export default function TournamentRegistration() {
     };
     const registrationId = (crypto.randomUUID && crypto.randomUUID()) || genUuidV4();
 
-    const { error: insError } = await supabase
-      .from('tournament_registrations')
-      .insert({
-        id: registrationId,
-        tournament_id: id,
-        category: finalCategory,
-        player1_name: p1NameNorm,
-        player1_email: p1Email,
-        player1_phone: p1Phone,
-        player2_name: p2NameNorm,
-        player2_email: p2Email,
-        player2_phone: p2Phone,
-        unavailable_times: unavailableTimes,
-        player1_shirt_size: giftIsShirt ? (p1Size || null) : null,
-        player2_shirt_size: giftIsShirt ? (p2Size || null) : null,
-        payment_status: paymentStatus,
-        payment_method: chosenMethod, // 'card' | 'club' | null
-        amount_paid: null,
-      });
+    // El jugador suelto va a su tabla (sin jugador 2 ni pago con tarjeta).
+    // Sin `id`: lo pone la base de datos y no hace falta para nada después.
+    const { error: insError } = individual
+      ? await supabase
+        .from('tournament_individual_registrations')
+        .insert({
+          tournament_id: id,
+          category: finalCategory,
+          player1_name: p1NameNorm,
+          player1_email: e1,
+          player1_phone: p1Phone,
+          player1_shirt_size: giftIsShirt ? (p1Size || null) : null,
+          unavailable_times: unavailableTimes,
+          payment_status: paymentStatus,
+          payment_method: chosenMethod, // 'club' | null
+        })
+      : await supabase
+        .from('tournament_registrations')
+        .insert({
+          id: registrationId,
+          tournament_id: id,
+          category: finalCategory,
+          player1_name: p1NameNorm,
+          player1_email: p1Email,
+          player1_phone: p1Phone,
+          player2_name: p2NameNorm,
+          player2_email: p2Email,
+          player2_phone: p2Phone,
+          unavailable_times: unavailableTimes,
+          player1_shirt_size: giftIsShirt ? (p1Size || null) : null,
+          player2_shirt_size: giftIsShirt ? (p2Size || null) : null,
+          payment_status: paymentStatus,
+          payment_method: chosenMethod, // 'card' | 'club' | null
+          amount_paid: null,
+        });
 
     if (insError) {
       const insMsg = String(insError.message || '');
       // 23505 = unique_violation: la misma pareja ya está inscrita en esa
       // categoría (índice único uq_tournament_registrations_pareja_categoria,
       // migración 20260824110000: mismo torneo + misma categoría + nombres
-      // normalizados sin importar el orden J1/J2).
+      // normalizados sin importar el orden J1/J2). Para los sueltos, el mismo
+      // nombre en la misma categoría (uq_tir_jugador_categoria).
       if (insError.code === '23505') {
-        toast('Esta pareja ya está inscrita en esa categoría. Si crees que es un error, contacta con el club.', 'error');
+        toast(individual
+          ? 'Ya hay un jugador con ese nombre inscrito en esta categoría. Si crees que es un error, contacta con el club.'
+          : 'Esta pareja ya está inscrita en esa categoría. Si crees que es un error, contacta con el club.', 'error');
+      } else if (insError.code === 'PM422' || insError.hint === 'DEMASIADAS_HORAS') {
+        // Regla de la base de datos (20261207100000): más horas «no puede»
+        // que el máximo del torneo. El mensaje ya viene en español.
+        toast(insMsg || (individual
+          ? 'Has marcado más horas en las que no puedes jugar de las que admite este torneo.'
+          : 'Habéis marcado más horas en las que no podéis jugar de las que admite este torneo.'), 'error', 9000);
+        irADisponibilidad();
+        // Se trae el máximo de ahora para que el contador lo enseñe.
+        supabase.from('tournaments').select('config').eq('id', id).single()
+          .then(({ data }) => {
+            if (data?.config) setTournament(t => (t ? { ...t, config: { ...t.config, maxUnavailableHours: data.config.maxUnavailableHours ?? null } } : t));
+          }, () => { /* se queda el que había */ });
+      } else if (insError.hint === 'DISPONIBILIDAD_NO_VALIDA') {
+        // Regla de la base de datos (20261207100000): la lista de horas «no
+        // puede» no tiene la forma de siempre. Esta página siempre la manda
+        // bien; si pasara, el mensaje ya viene en español.
+        toast(insMsg || 'La disponibilidad enviada no es válida. Vuelve a cargar la página e inténtalo de nuevo.', 'error', 9000);
       } else if (insError.code === '42501' || /row-level security/i.test(insMsg)) {
         // La policy de INSERT (torneo_admite_inscripciones) ha dicho que no:
         // el torneo cerró, venció el plazo o se publicó el cuadro mientras el
         // jugador rellenaba el formulario. Decirle "vuelve a intentarlo" aquí
         // le engaña: enseñamos la vista de inscripción cerrada.
-        toast('Las inscripciones de este torneo están cerradas.', 'error');
-        setTournament(t => (t ? { ...t, config: { ...t.config, registrationClosed: true } } : t));
+        // En la tabla de los sueltos la regla pide además que el torneo siga
+        // siendo individual: si el club lo acaba de pasar a parejas, se dice eso.
+        let cambioDeTipo = false;
+        if (individual) {
+          try {
+            const { data: f } = await supabase.from('tournaments').select('config').eq('id', id).single();
+            if (f?.config && !esInscripcionIndividual(f.config)) {
+              cambioDeTipo = true;
+              setTournament(t => (t ? { ...t, config: { ...t.config, registrationMode: f.config.registrationMode ?? null } } : t));
+              toast('El club ha cambiado este torneo a inscripción por parejas. Revisa el formulario y vuelve a enviarlo.', 'info', 9000);
+            }
+          } catch { /* se trata como cerrado */ }
+        }
+        if (!cambioDeTipo) {
+          toast('Las inscripciones de este torneo están cerradas.', 'error');
+          setTournament(t => (t ? { ...t, config: { ...t.config, registrationClosed: true } } : t));
+        }
       } else {
         toast('Hubo un error al registrarte. Vuelve a intentarlo.', 'error');
       }
@@ -671,6 +798,8 @@ export default function TournamentRegistration() {
   // Inscripción guardada (o vuelta del TPV con pago OK: ?inscripcion=ok).
   if (success || payScreen === 'ok') {
     const paid = payScreen === 'ok';
+    // Jugador suelto (mixing): nunca pasa por la pasarela.
+    const suelto = individual && !paid;
     return (
       <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', backgroundColor: paid ? '#F0FDF4' : '#FFFBEB' }}>
         <div style={{ backgroundColor: 'white', padding: '3rem', borderRadius: '1.5rem', textAlign: 'center', boxShadow: '0 10px 15px -3px rgba(0,0,0,0.1)', maxWidth: '440px' }}>
@@ -679,13 +808,17 @@ export default function TournamentRegistration() {
           <p style={{ color: '#475569', marginBottom: '1rem', lineHeight: '1.5' }}>
             {paid
               ? <>El pago se ha realizado correctamente. La inscripción queda <strong>pendiente de confirmación</strong> por parte del club.</>
-              : <>Tu inscripción está <strong>pendiente de confirmación</strong> por parte del club.</>}
+              : suelto
+                ? <>Ya estás apuntado. <strong>El club formará las parejas</strong> con los jugadores inscritos.</>
+                : <>Tu inscripción está <strong>pendiente de confirmación</strong> por parte del club.</>}
           </p>
           <p style={{ color: '#64748B', fontSize: '0.9rem', marginBottom: '2rem', lineHeight: '1.5' }}>
-            Recibiréis un correo cuando validemos que la pareja encaja en la categoría seleccionada.
+            {suelto
+              ? 'Cuando se publique el cuadro te avisaremos por correo y en él verás tu pareja y los horarios de tus partidos.'
+              : 'Recibiréis un correo cuando validemos que la pareja encaja en la categoría seleccionada.'}
           </p>
           <button onClick={hacerOtraInscripcion} style={{ width: '100%', padding: '0.875rem', backgroundColor: 'transparent', color: '#15803D', border: '1.5px solid #BBF7D0', borderRadius: '0.75rem', fontWeight: 700, cursor: 'pointer', fontSize: '1rem', marginBottom: '0.75rem' }}>
-            Inscribir a otra pareja
+            {suelto ? 'Inscribir a otro jugador' : 'Inscribir a otra pareja'}
           </button>
           <button onClick={() => navigate('/')} style={{ width: '100%', padding: '0.875rem', backgroundColor: '#0F172A', color: 'white', border: 'none', borderRadius: '0.75rem', fontWeight: 700, cursor: 'pointer', fontSize: '1rem' }}>
             Ir a Padel Medina
@@ -748,7 +881,14 @@ export default function TournamentRegistration() {
           )}
           {!deadlinePassed && (
             <p style={{ margin: '0.75rem 0 0', color: '#64748B', fontWeight: 500 }}>
-              Rellena los datos de tu pareja para apuntaros al torneo.
+              {individual
+                ? 'Rellena tus datos para apuntarte al torneo.'
+                : 'Rellena los datos de tu pareja para apuntaros al torneo.'}
+            </p>
+          )}
+          {!deadlinePassed && individual && (
+            <p data-aviso-individual style={{ margin: '0.75rem auto 0', maxWidth: '30rem', color: '#1E3A8A', backgroundColor: '#EFF6FF', border: '1px solid #BFDBFE', borderRadius: '0.75rem', padding: '0.6rem 0.9rem', fontSize: '0.85rem', fontWeight: 600, lineHeight: 1.5 }}>
+              🔀 Inscripción individual: te apuntas tú solo y el club forma las parejas con los jugadores inscritos.
             </p>
           )}
         </div>
@@ -774,13 +914,13 @@ export default function TournamentRegistration() {
             <select value={cat} onChange={e => { setCat(e.target.value); setCat2(''); }} style={selectStyle} required>
               {categories.map(c => <option key={c} value={c}>{c}</option>)}
             </select>
-            {categories.length > 1 && (
+            {categories.length > 1 && !individual && (
               <label style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', marginTop: '0.75rem', cursor: 'pointer', fontSize: '0.9rem', color: '#475569', fontWeight: 600 }}>
                 <input type="checkbox" checked={dualCategory} onChange={e => { setDualCategory(e.target.checked); if (!e.target.checked) setCat2(''); }} style={{ width: '16px', height: '16px', cursor: 'pointer', accentColor: '#F97316' }} />
                 ¿Participáis también en otra categoría?
               </label>
             )}
-            {dualCategory && (
+            {dualCategory && !individual && (
               <div style={{ marginTop: '0.5rem' }}>
                 <p style={{ margin: '0 0 0.4rem', fontSize: '0.78rem', color: '#92400E', fontWeight: 600 }}>Segunda categoría:</p>
                 <select value={cat2} onChange={e => setCat2(e.target.value)} style={selectStyle} required={dualCategory}>
@@ -794,8 +934,24 @@ export default function TournamentRegistration() {
           {/* 2 — Jugadores */}
           <section>
             <h2 style={stepStyle}>
-              <Num>2</Num> Jugadores
+              <Num>2</Num> {individual ? 'Tus datos' : 'Jugadores'}
             </h2>
+            {individual ? (
+              /* Jugador suelto: un solo jugador, con el correo obligatorio. Los
+                 campos del jugador 2 no se pintan (ocultos con `required`
+                 pararían el envío sin decir nada). */
+              <div data-tus-datos style={{ border: '1.5px solid #E2E8F0', borderRadius: '1rem', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+                <input type="text" required placeholder="Nombre completo *" autoComplete="name" value={p1Name} onChange={e => setP1Name(e.target.value)} style={inputStyle} />
+                <input type="email" required placeholder="Correo *" autoComplete="email" value={p1Email} onChange={e => setP1Email(e.target.value)} style={inputStyle} />
+                <input type="tel" required placeholder="Teléfono *" autoComplete="tel" value={p1Phone} onChange={e => setP1Phone(e.target.value)} style={inputStyle} />
+                {giftIsShirt && (
+                  <select required value={p1Size} onChange={e => setP1Size(e.target.value)} style={{ ...inputStyle, cursor: 'pointer', backgroundColor: '#F0F9FF' }}>
+                    <option value="">Talla camiseta *</option>
+                    {['XS','S','M','L','XL','XXL'].map(s => <option key={s} value={s}>{s}</option>)}
+                  </select>
+                )}
+              </div>
+            ) : (
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
               {/* Jugador 1 */}
               <div style={{ border: '1.5px solid #E2E8F0', borderRadius: '1rem', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
@@ -824,15 +980,33 @@ export default function TournamentRegistration() {
                 )}
               </div>
             </div>
+            )}
             <p style={{ margin: '0.6rem 0 0', fontSize: '0.78rem', color: '#475569', fontWeight: 600 }}>
-              📧 Indica al menos un correo (J1 o J2). Lo usaremos para avisaros cuando el club valide la inscripción.
+              {individual
+                ? '📧 Te escribiremos a este correo para confirmar tu inscripción y avisarte cuando se publique el cuadro.'
+                : '📧 Indica al menos un correo (J1 o J2). Lo usaremos para avisaros cuando el club valide la inscripción.'}
             </p>
             {giftIsShirt && (
               <p style={{ margin: '0.4rem 0 0', fontSize: '0.78rem', color: '#0369A1', fontWeight: 600 }}>
-                🎁 Este torneo regala camiseta a los inscritos. Indica la talla de cada jugador.
+                {individual
+                  ? '🎁 Este torneo regala camiseta a los inscritos. Indica tu talla.'
+                  : '🎁 Este torneo regala camiseta a los inscritos. Indica la talla de cada jugador.'}
               </p>
             )}
-            {feeEnabled && feeAmount > 0 && (
+            {feeEnabled && feeAmount > 0 && individual && (
+              <div data-cuota-individual style={{ marginTop: '0.75rem', padding: '0.85rem 1rem', backgroundColor: '#F0FDF4', border: '1.5px solid #BBF7D0', borderRadius: '0.75rem' }}>
+                <p style={{ margin: 0, fontSize: '0.85rem', color: '#15803D', fontWeight: 800 }}>
+                  💳 Cuota de inscripción
+                </p>
+                <p style={{ margin: '0.3rem 0 0 0', fontSize: '0.78rem', color: '#166534', lineHeight: 1.5 }}>
+                  <strong>{feeAmount.toFixed(2).replace('.', ',')} € por jugador</strong> · se paga en el club
+                </p>
+                <p style={{ margin: '0.55rem 0 0', fontSize: '0.74rem', color: '#166534', lineHeight: 1.4 }}>
+                  Tu inscripción quedará como pendiente. Pasa por el club a abonar la cuota; el organizador la marcará como pagada al recibirla.
+                </p>
+              </div>
+            )}
+            {feeEnabled && feeAmount > 0 && !individual && (
               <div style={{ marginTop: '0.75rem', padding: '0.85rem 1rem', backgroundColor: '#F0FDF4', border: '1.5px solid #BBF7D0', borderRadius: '0.75rem' }}>
                 <p style={{ margin: 0, fontSize: '0.85rem', color: '#15803D', fontWeight: 800 }}>
                   💳 Cuota de inscripción
@@ -872,13 +1046,20 @@ export default function TournamentRegistration() {
 
             {/* Obligatorio: una de las dos opciones (27/10/2026) */}
             <p style={{ margin: '0 0 0.75rem', fontSize: '0.85rem', color: '#475569', lineHeight: 1.5 }}>
-              <strong>Obligatorio.</strong> El club organiza los partidos con esto: elegid una opción.
+              <strong>Obligatorio.</strong> {individual
+                ? 'El club organiza los partidos y las parejas con esto: elige una opción.'
+                : 'El club organiza los partidos con esto: elegid una opción.'}
             </p>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: '0.6rem', marginBottom: '1rem' }}>
-              {[
-                { id: 'all', titulo: '✅ Podemos jugar a cualquier hora', detalle: 'Sin restricciones: no hace falta marcar nada.' },
-                { id: 'some', titulo: '⛔ Hay horas en las que NO podemos jugar', detalle: 'Marcad en la rejilla las horas en las que no podéis.' },
-              ].map(op => {
+              {(individual
+                ? [
+                  { id: 'all', titulo: '✅ Puedo jugar a cualquier hora', detalle: 'Sin restricciones: no hace falta marcar nada.' },
+                  { id: 'some', titulo: '⛔ Hay horas en las que NO puedo jugar', detalle: maxNoPuede != null ? `Marca en la rejilla las horas en las que no puedes (como máximo ${maxNoPuede}).` : 'Marca en la rejilla las horas en las que no puedes.' },
+                ]
+                : [
+                  { id: 'all', titulo: '✅ Podemos jugar a cualquier hora', detalle: 'Sin restricciones: no hace falta marcar nada.' },
+                  { id: 'some', titulo: '⛔ Hay horas en las que NO podemos jugar', detalle: maxNoPuede != null ? `Marcad en la rejilla las horas en las que no podéis (como máximo ${maxNoPuede}).` : 'Marcad en la rejilla las horas en las que no podéis.' },
+                ]).map(op => {
                 const activa = availChoice === op.id;
                 return (
                   <button
@@ -898,7 +1079,9 @@ export default function TournamentRegistration() {
 
             {availChoice === 'all' && (
               <p style={{ margin: 0, fontSize: '0.82rem', color: '#166534', backgroundColor: '#F0FDF4', border: '1px solid #BBF7D0', borderRadius: '0.75rem', padding: '0.75rem 1rem', lineHeight: 1.5 }}>
-                Perfecto: os podrán poner a cualquier hora del torneo.
+                {individual
+                  ? 'Perfecto: te podrán poner a cualquier hora del torneo.'
+                  : 'Perfecto: os podrán poner a cualquier hora del torneo.'}
               </p>
             )}
 
@@ -908,8 +1091,18 @@ export default function TournamentRegistration() {
             {/* Warning */}
             <div style={{ backgroundColor: '#FFFBEB', border: '1px solid #FDE68A', borderRadius: '0.75rem', padding: '0.75rem 1rem', marginBottom: '1rem' }}>
               <p style={{ margin: 0, fontSize: '0.82rem', color: '#92400E', lineHeight: 1.5 }}>
-                Selecciona las celdas en las que la pareja <strong>NO PUEDE JUGAR</strong>. Puedes pulsar y arrastrar para marcar varias horas a la vez.
+                Selecciona las celdas en las que {individual ? <strong>NO PUEDES JUGAR</strong> : <>la pareja <strong>NO PUEDE JUGAR</strong></>}. Puedes pulsar y arrastrar para marcar varias horas a la vez.
               </p>
+              {maxNoPuede != null && (
+                <p style={{ margin: '0.4rem 0 0', fontSize: '0.82rem', color: '#92400E', lineHeight: 1.5 }}>
+                  En este torneo se pueden marcar como máximo <strong>{maxNoPuede} hora{maxNoPuede !== 1 ? 's' : ''}</strong>. Con más, no {individual ? 'te puedes' : 'os podéis'} inscribir.
+                </p>
+              )}
+              {individual && (
+                <p style={{ margin: '0.4rem 0 0', fontSize: '0.82rem', color: '#92400E', lineHeight: 1.5 }}>
+                  Cuantas menos horas marques, más fácil será encontrarte pareja.
+                </p>
+              )}
             </div>
 
             {/* Legend */}
@@ -978,13 +1171,25 @@ export default function TournamentRegistration() {
             </div>
 
             {gridBlockedSlots.size > 0 && (
-              <p style={{ margin: '0.6rem 0 0', fontSize: '0.78rem', color: '#DC2626', fontWeight: 600 }}>
-                {gridBlockedSlots.size} hora{gridBlockedSlots.size !== 1 ? 's' : ''} marcada{gridBlockedSlots.size !== 1 ? 's' : ''} como no disponible
+              <p data-contador-no-puede style={{ margin: '0.6rem 0 0', fontSize: '0.78rem', color: '#DC2626', fontWeight: 600 }}>
+                {horasNoPuede} hora{horasNoPuede !== 1 ? 's' : ''} marcada{horasNoPuede !== 1 ? 's' : ''} como no disponible
+                {maxNoPuede != null && ` (máximo ${maxNoPuede})`}
               </p>
+            )}
+            {pasaDelMaximo && (
+              <div role="alert" data-aviso-maximo style={{ marginTop: '0.6rem', backgroundColor: '#FEF2F2', border: '1px solid #FECACA', borderRadius: '0.75rem', padding: '0.75rem 1rem' }}>
+                <p style={{ margin: 0, fontSize: '0.82rem', color: '#991B1B', fontWeight: 700, lineHeight: 1.5 }}>
+                  {individual
+                    ? `Te pasas del máximo: has marcado ${horasNoPuede} horas y este torneo admite ${maxNoPuede}. Con más horas en las que no puedes jugar, no te puedes inscribir.`
+                    : `Os pasáis del máximo: habéis marcado ${horasNoPuede} horas y este torneo admite ${maxNoPuede}. Con más horas en las que no podéis jugar, no os podéis inscribir.`}
+                </p>
+              </div>
             )}
             {gridBlockedSlots.size === 0 && (
               <p style={{ margin: '0.6rem 0 0', fontSize: '0.78rem', color: '#B45309', fontWeight: 600 }}>
-                Marcad al menos una hora. Si en realidad podéis a cualquier hora, elegid la primera opción.
+                {individual
+                  ? 'Marca al menos una hora. Si en realidad puedes a cualquier hora, elige la primera opción.'
+                  : 'Marcad al menos una hora. Si en realidad podéis a cualquier hora, elegid la primera opción.'}
               </p>
             )}
               </>

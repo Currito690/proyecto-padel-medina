@@ -2,14 +2,33 @@
 // Lo usan send-registration-admin-notify (en cada inscripción nueva) y
 // send-tournament-confirmation (action 'received', para mandarlo a mano).
 // Los textos que llegan aquí ya vienen escapados.
+//
+// `individual` (7/12/2026): jugador que se apunta solo a un torneo de
+// «mixing»; el mismo correo en singular y explicando que el club le buscará
+// pareja. Sin él, el correo de siempre a la pareja.
 
 const CONTACTO = 'info@padelmedina.com';
 
-export function asuntoInscripcionRecibida(torneo: string, categoria: string): string {
-  return `Hemos recibido vuestra inscripción – ${torneo} (${categoria})`;
+export function asuntoInscripcionRecibida(torneo: string, categoria: string, individual = false): string {
+  return `Hemos recibido ${individual ? 'tu' : 'vuestra'} inscripción – ${torneo} (${categoria})`;
 }
 
-export function htmlInscripcionRecibida(pareja: string, torneo: string, categoria: string): string {
+function textos(nombre: string, individual: boolean) {
+  return individual
+    ? {
+      titulo: '¡Genial! Hemos recibido tu inscripción',
+      saludo: `Hola <strong style="color:#0F172A">${nombre}</strong>, gracias por apuntarte. Tu inscripción ya está registrada.`,
+      nota: '💡 Te has apuntado solo: el club formará las parejas con los jugadores inscritos. Cuando se publique el cuadro te avisaremos por correo y en él verás tu pareja y los horarios de tus partidos.',
+    }
+    : {
+      titulo: '¡Genial! Hemos recibido vuestra inscripción',
+      saludo: `Hola <strong style="color:#0F172A">${nombre}</strong>, gracias por apuntaros. Vuestra inscripción ya está registrada.`,
+      nota: '💡 El club revisará la inscripción y os avisaremos por correo cuando esté confirmada. Cuando se publique el cuadro recibiréis los horarios de vuestros partidos.',
+    };
+}
+
+export function htmlInscripcionRecibida(pareja: string, torneo: string, categoria: string, individual = false): string {
+  const t = textos(pareja, individual);
   return `<!DOCTYPE html>
 <html lang="es">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -24,9 +43,9 @@ export function htmlInscripcionRecibida(pareja: string, torneo: string, categori
       <p style="color:rgba(255,255,255,0.85);margin:6px 0 0;font-size:14px;font-weight:500">Inscripción recibida</p>
     </td></tr>
     <tr><td style="padding:32px 28px">
-      <h2 style="color:#0F172A;font-size:22px;margin:0 0 10px;font-weight:800">¡Genial! Hemos recibido vuestra inscripción</h2>
+      <h2 style="color:#0F172A;font-size:22px;margin:0 0 10px;font-weight:800">${t.titulo}</h2>
       <p style="color:#64748B;margin:0 0 24px;font-size:15px;line-height:1.6">
-        Hola <strong style="color:#0F172A">${pareja}</strong>, gracias por apuntaros. Vuestra inscripción ya está registrada.
+        ${t.saludo}
       </p>
       <table width="100%" cellpadding="0" cellspacing="0" style="background:#F8FAFC;border-radius:12px;margin-bottom:24px">
         <tr><td style="padding:18px 20px">
@@ -39,7 +58,7 @@ export function htmlInscripcionRecibida(pareja: string, torneo: string, categori
       <table width="100%" cellpadding="0" cellspacing="0" style="background:#F0FDF4;border:1px solid #BBF7D0;border-radius:10px;margin-bottom:24px">
         <tr><td style="padding:14px 16px">
           <p style="margin:0;font-size:13px;color:#15803D;line-height:1.6">
-            💡 El club revisará la inscripción y os avisaremos por correo cuando esté confirmada. Cuando se publique el cuadro recibiréis los horarios de vuestros partidos.
+            ${t.nota}
           </p>
         </td></tr>
       </table>
@@ -57,14 +76,24 @@ export function htmlInscripcionRecibida(pareja: string, torneo: string, categori
 </html>`;
 }
 
-export function textoInscripcionRecibida(pareja: string, torneo: string, categoria: string): string {
-  return [
-    `¡Genial! Hemos recibido vuestra inscripción, ${pareja}.`,
-    '',
-    `Torneo: ${torneo}`,
-    `Categoría: ${categoria}`,
-    '',
-    'El club revisará la inscripción y os avisaremos por correo cuando esté confirmada.',
-    `¿Dudas? Escríbenos a ${CONTACTO}`,
-  ].join('\n');
+export function textoInscripcionRecibida(pareja: string, torneo: string, categoria: string, individual = false): string {
+  return (individual
+    ? [
+      `¡Genial! Hemos recibido tu inscripción, ${pareja}.`,
+      '',
+      `Torneo: ${torneo}`,
+      `Categoría: ${categoria}`,
+      '',
+      'Te has apuntado solo: el club formará las parejas con los jugadores inscritos. Cuando se publique el cuadro te avisaremos por correo y en él verás tu pareja y los horarios de tus partidos.',
+      `¿Dudas? Escríbenos a ${CONTACTO}`,
+    ]
+    : [
+      `¡Genial! Hemos recibido vuestra inscripción, ${pareja}.`,
+      '',
+      `Torneo: ${torneo}`,
+      `Categoría: ${categoria}`,
+      '',
+      'El club revisará la inscripción y os avisaremos por correo cuando esté confirmada.',
+      `¿Dudas? Escríbenos a ${CONTACTO}`,
+    ]).join('\n');
 }

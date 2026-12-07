@@ -14,6 +14,8 @@ import { descargarBlob, descargarDataUrl, descargarTexto } from '../../utils/des
 import { dibujarCuadroPdf } from '../../utils/cuadroPdf';
 import { prepararCartel } from '../../utils/cartel';
 import { registrarTrabajoPendiente } from '../../utils/versionNueva';
+import { maxHorasNoPuede, contarHorasNoPuede } from '../../utils/limiteHoras';
+import { esInscripcionIndividual, matrizComunes, sugerirParejas, unirNoDisponibles } from '../../utils/mixing';
 import { crearParrilla, intervalosExternos, agendaDeCuadros, crearAgenda, elegirHueco, ocupar, ocuparPartido, liberar, huecosComunes, parsearTiempo, textoTiempo, disponibleEn, horasBloqueadas, parejaLibre, pistaLibre, colocarPorAfinidad, restarTramos, horasDeInicio, etiquetaHora, toMin as aMinutos } from '../../utils/torneoHorarios';
 
 const HOURS = [
@@ -399,6 +401,17 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
   const [qrDataUrl, setQrDataUrl] = useState('');
   // Panel de cabezas de serie (selector por categoría)
   const [showSeedsPanel, setShowSeedsPanel] = useState(false);
+  // «🔀 Formar parejas» (mixing, 7/12/2026): jugadores que se apuntan solos
+  // (tabla tournament_individual_registrations) y las parejas que les forma
+  // el club. mixElegido = id del primer jugador elegido para formar pareja a
+  // mano; mixPropuesta = parejas propuestas por horarios, aún sin crear.
+  const [showMixing, setShowMixing] = useState(false);
+  const [sueltos, setSueltos] = useState([]);
+  const [loadingSueltos, setLoadingSueltos] = useState(false);
+  const [mixCat, setMixCat] = useState('');
+  const [mixElegido, setMixElegido] = useState(null);
+  const [mixPropuesta, setMixPropuesta] = useState(null);
+  const [mixTrabajando, setMixTrabajando] = useState(false);
   // Editor de pistas durante el torneo (panel modal)
   const [showCourtsEditor, setShowCourtsEditor] = useState(false);
   // Dropdown "Más opciones" en la cabecera del cuadro. Agrupa las acciones
@@ -880,7 +893,8 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
   const ocupadoRef = useRef(false);
   ocupadoRef.current = !!(editingTime || editingParticipant || editingRegAvail || savingRegAvail || editingScoreId
     || recipientPickerOpen || recipientPickerSending || subiendoCartel || matchesListPdfLoading
-    || showFormatPicker || showSeedsPanel || showCourtsEditor || exportandoRef.current);
+    || showFormatPicker || showSeedsPanel || showCourtsEditor || exportandoRef.current
+    || mixTrabajando || mixPropuesta);
   useEffect(() => registrarTrabajoPendiente(async ({ manual = false } = {}) => {
     // Con la barra roja hay cambios que no se han podido guardar: que decida el admin.
     if (conflictoRemotoRef.current) return false;
@@ -1279,8 +1293,16 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
       .select('id', { count: 'exact', head: true })
       .eq('tournament_id', tournamentKey)
       .eq('payment_status', 'paid');
-    const paidWarning = paidCount > 0
-      ? `\n\n⚠️ Hay ${paidCount} inscripción(es) con pago registrado que se borrarán.`
+    // Y los jugadores sueltos del mixing (si la tabla aún no existe en la base
+    // de datos, la consulta falla y cuentan 0).
+    const { count: paidSueltos } = await supabase
+      .from('tournament_individual_registrations')
+      .select('id', { count: 'exact', head: true })
+      .eq('tournament_id', tournamentKey)
+      .eq('payment_status', 'paid');
+    const totalPagadas = (paidCount || 0) + (paidSueltos || 0);
+    const paidWarning = totalPagadas > 0
+      ? `\n\n⚠️ Hay ${totalPagadas} inscripción(es) con pago registrado que se borrarán.`
       : '';
     const ok = await confirmDialog(
       '¿Estás seguro de que quieres borrar este torneo y empezar uno nuevo? Se perderán todas las parejas, las inscripciones online y el cuadro generado, y el torneo dejará de estar publicado.' + paidWarning,
@@ -1297,6 +1319,10 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
     const alDia = await comprobarAlDia();
     if (alDia === false) { avisarNoHecho('reiniciado el torneo'); return; }
     if (alDia && alDia.data) { marcarConflicto(MENSAJE_CAMBIOS_FUERA); avisarNoHecho('reiniciado el torneo', 'fuera'); return; }
+    // Primero los jugadores sueltos del mixing. Si la tabla aún no existe en la
+    // base de datos (PGRST205 / 42P01), no hay nada que borrar.
+    const { error: sueltosErr } = await supabase.from('tournament_individual_registrations').delete().eq('tournament_id', tournamentKey);
+    if (sueltosErr && !['PGRST205', '42P01'].includes(sueltosErr.code)) { toast('Error al borrar los jugadores sueltos: ' + sueltosErr.message, 'error'); return; }
     const { error: regErr } = await supabase.from('tournament_registrations').delete().eq('tournament_id', tournamentKey);
     if (regErr) { toast('Error al borrar inscripciones: ' + regErr.message, 'error'); return; }
     const { error } = await escribirConfig({ ...freshConfig, rounds: {}, consRounds: {}, participants: [], phase: 'config' }, { name: 'Torneo', status: 'draft' }, false);
@@ -1309,6 +1335,9 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
     setRounds({});
     setConsRounds({});
     setRegsList([]);
+    setSueltos([]);
+    setMixElegido(null);
+    setMixPropuesta(null);
     setNewCouple('');
     setNewCoupleCategory('Masculino');
     // publishedId se mantiene: siempre es tournamentKey (la fila existe).
@@ -1390,9 +1419,225 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
     setLoadingRegs(false);
   };
 
+  // ── Mixing (7/12/2026): jugadores que se apuntan solos ─────────────────
+  // En un torneo con config.registrationMode = 'individual' cada jugador se
+  // apunta solo (tabla tournament_individual_registrations) y el club le
+  // forma pareja aquí. Una pareja formada es una inscripción de pareja normal
+  // (tournament_registrations, ya confirmada, con la unión de las horas «no
+  // puede» de los dos) y los dos sueltos apuntan a ella con pareja_id. Desde
+  // ahí sigue el camino de siempre (participants, cuadro, correos). Deshacerla
+  // = borrar esa fila: la base de datos suelta a los dos (ON DELETE SET NULL).
+  const esIndividual = esInscripcionIndividual(tConfig);
+  const cargarSueltos = async ({ silencioso = false } = {}) => {
+    if (!publishedId) return;
+    setLoadingSueltos(true);
+    const { data, error } = await supabase
+      .from('tournament_individual_registrations')
+      .select('*')
+      .eq('tournament_id', publishedId)
+      .order('created_at', { ascending: true });
+    setLoadingSueltos(false);
+    if (error) {
+      if (!silencioso) toast('No se han podido cargar los jugadores sueltos: ' + error.message, 'error');
+      return;
+    }
+    setSueltos(data || []);
+  };
+  // Al entrar en la fase de inscripción de un torneo individual: para el
+  // contador del botón «Formar parejas» y el aviso al generar el cuadro.
+  useEffect(() => {
+    if (publishedId && esIndividual && phase === 'setup') cargarSueltos({ silencioso: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [publishedId, esIndividual, phase]);
+
   const openRegistrationsPanel = async () => {
     setShowRegistrations(true);
-    await loadRegistrations();
+    // Los sueltos, para reconocer las parejas que ha formado el club.
+    await Promise.all([loadRegistrations(), cargarSueltos({ silencioso: true })]);
+  };
+
+  const abrirMixing = async () => {
+    setMixElegido(null);
+    setMixPropuesta(null);
+    setShowMixing(true);
+    await Promise.all([cargarSueltos(), loadRegistrations()]);
+  };
+
+  // Antes de tocar parejas: esta pantalla tiene que estar guardando y al día
+  // (la pareja entra o sale de «participants», que va con el autoguardado).
+  const mixingAlDia = async (que) => {
+    const alDia = await comprobarAlDia();
+    if (alDia === false) { avisarNoHecho(que); return false; }
+    if (alDia && alDia.data) { marcarConflicto(MENSAJE_CAMBIOS_FUERA); avisarNoHecho(que, 'fuera'); return false; }
+    return true;
+  };
+
+  // Forma la pareja A + B (dos sueltos de la misma categoría y sin pareja).
+  // Devuelve true si la ha creado.
+  const formarPareja = async (x, y) => {
+    if (!publishedId || !x || !y || x.id === y.id) return false;
+    // Jugador 1, el que se apuntó antes: el nombre de la pareja sale igual
+    // aquí, en Inscripciones y en el cuadro.
+    const [a, b] = String(y.created_at || '') < String(x.created_at || '') ? [y, x] : [x, y];
+    if (a.category !== b.category) { toast('Solo se pueden juntar jugadores de la misma categoría.', 'error'); return false; }
+    if (a.pareja_id || b.pareja_id) { toast('Alguno de los dos ya tiene pareja.', 'error'); return false; }
+    const fila = {
+      tournament_id: publishedId,
+      category: a.category,
+      player1_name: a.player1_name,
+      player1_email: a.player1_email,
+      player1_phone: a.player1_phone,
+      player1_shirt_size: a.player1_shirt_size,
+      player2_name: b.player1_name,
+      player2_email: b.player1_email,
+      player2_phone: b.player1_phone,
+      player2_shirt_size: b.player1_shirt_size,
+      unavailable_times: unirNoDisponibles(a.unavailable_times, b.unavailable_times, hoursToRanges, activeDays),
+      // La cuota la paga cada jugador en su inscripción suelta, no la pareja.
+      payment_status: 'not_required',
+      payment_method: null,
+      amount_paid: null,
+      // Nace confirmada: así no se manda el aviso de «nueva inscripción».
+      confirmation_status: 'confirmed',
+      confirmed_at: new Date().toISOString(),
+    };
+    const { data: creada, error } = await supabase.from('tournament_registrations').insert(fila).select().single();
+    if (error || !creada) {
+      toast(error?.code === '23505'
+        ? `Ya hay una pareja «${a.player1_name} y ${b.player1_name}» inscrita en ${a.category}.`
+        : 'No se ha podido formar la pareja: ' + (error?.message || 'sin respuesta'), 'error', 8000);
+      return false;
+    }
+    // Se apunta en los dos sueltos, solo si siguen sin pareja: si otro
+    // dispositivo ha emparejado a alguno mientras tanto, se deshace.
+    const { data: enlazados, error: errEnlace } = await supabase
+      .from('tournament_individual_registrations')
+      .update({ pareja_id: creada.id })
+      .in('id', [a.id, b.id])
+      .is('pareja_id', null)
+      .select('id');
+    if (errEnlace || (enlazados || []).length !== 2) {
+      await supabase.from('tournament_registrations').delete().eq('id', creada.id);
+      toast(errEnlace
+        ? 'No se ha podido formar la pareja: ' + errEnlace.message
+        : 'Alguno de los dos ya tenía pareja (desde otro dispositivo). He vuelto a cargar la lista.', 'error', 8000);
+      await cargarSueltos();
+      return false;
+    }
+    setSueltos(prev => prev.map(s => ((s.id === a.id || s.id === b.id) ? { ...s, pareja_id: creada.id } : s)));
+    setRegsList(prev => (prev.some(r => r.id === creada.id) ? prev : [...prev, creada]));
+    const nuevaP = participantFromReg(creada);
+    setParticipants(prev => (prev.some(p => sameCouple(p, nuevaP)) ? prev : [...prev, nuevaP]));
+    warnIfDrawn(creada.category, `Pareja nueva: ${nuevaP.name}.`);
+    return true;
+  };
+
+  const formarParejaElegida = async (a, b) => {
+    if (mixTrabajando) return;
+    if (!(await mixingAlDia('formado la pareja'))) return;
+    setMixTrabajando(true);
+    try {
+      if (await formarPareja(a, b)) {
+        setMixElegido(null);
+        // Una propuesta abierta puede llevar a alguno de los dos: fuera.
+        setMixPropuesta(null);
+        toast(`🔀 Pareja formada: ${a.player1_name} y ${b.player1_name}.`, 'success');
+      }
+    } finally {
+      setMixTrabajando(false);
+    }
+  };
+
+  // Propuesta por horarios para los sueltos sin pareja de la categoría `cat`
+  // (ver sugerirParejas en utils/mixing.js). No crea nada todavía.
+  const proponerParejas = (cat) => {
+    const libres = sueltos.filter(s => s.category === cat && !s.pareja_id);
+    if (libres.length < 2) { toast('Hacen falta al menos 2 jugadores sin pareja en esta categoría.', 'error'); return; }
+    const dur = parseInt(tConfig.matchDurationByCategory?.[cat], 10) || 60;
+    const { parejas, sobra } = sugerirParejas(
+      libres.map(s => ({ ...s, prefRules: s.unavailable_times || [] })),
+      crearParrilla(tConfig),
+      dur,
+    );
+    setMixElegido(null);
+    setMixPropuesta({ cat, parejas, sobra });
+  };
+
+  const crearPropuesta = async () => {
+    if (!mixPropuesta || mixTrabajando) return;
+    if (!(await mixingAlDia('formado ninguna pareja'))) return;
+    const { parejas } = mixPropuesta;
+    setMixTrabajando(true);
+    let hechas = 0;
+    try {
+      // Si falla una (otro dispositivo, pareja repetida), se sigue con las demás.
+      for (const p of parejas) {
+        if (await formarPareja(p.a, p.b)) hechas += 1;
+      }
+    } finally {
+      setMixTrabajando(false);
+      setMixPropuesta(null);
+    }
+    if (hechas === parejas.length) toast(`🔀 ${hechas} pareja${hechas === 1 ? '' : 's'} formada${hechas === 1 ? '' : 's'}.`, 'success');
+    else toast(`Se han formado ${hechas} de ${parejas.length} parejas. Revisa los jugadores que siguen sin pareja.`, 'error', 9000);
+  };
+
+  const deshacerPareja = async (pairId) => {
+    if (mixTrabajando) return;
+    const miembros = sueltos.filter(s => s.pareja_id === pairId);
+    const fila = regsList.find(r => r.id === pairId);
+    const nombre = fila ? `${fila.player1_name} y ${fila.player2_name}` : miembros.map(s => s.player1_name).join(' y ');
+    const cat = fila?.category || miembros[0]?.category || '';
+    const ok = await confirmDialog(
+      `¿Deshacer la pareja "${nombre}" (${cat})?\n\nLos dos vuelven a la lista de jugadores sin pareja. Si la pareja ya está en el cuadro, habrá que volver a generarlo.`,
+      { title: 'Deshacer pareja', okText: 'Deshacer', danger: true }
+    );
+    if (!ok) return;
+    if (!(await mixingAlDia('deshecho la pareja'))) return;
+    setMixTrabajando(true);
+    const { error } = await supabase.from('tournament_registrations').delete().eq('id', pairId);
+    setMixTrabajando(false);
+    if (error) { toast('No se ha podido deshacer la pareja: ' + error.message, 'error'); return; }
+    setSueltos(prev => prev.map(s => (s.pareja_id === pairId ? { ...s, pareja_id: null } : s)));
+    setRegsList(prev => prev.filter(r => r.id !== pairId));
+    setParticipants(prev => prev.filter(p => p.id !== pairId));
+    setMixPropuesta(null);
+    toast('↩️ Pareja deshecha: los dos vuelven a estar sin pareja.', 'success');
+    warnIfDrawn(cat, 'La pareja deshecha estaba en el cuadro.');
+  };
+
+  const borrarSuelto = async (s) => {
+    if (s.pareja_id) { toast('Este jugador tiene pareja: primero deshaz la pareja.', 'error'); return; }
+    const ok = await confirmDialog(
+      `¿Borrar la inscripción de "${s.player1_name}" (${s.category})?\n\nEsta acción no se puede deshacer.`,
+      { title: 'Borrar jugador', okText: 'Borrar', danger: true }
+    );
+    if (!ok) return;
+    const { error } = await supabase.from('tournament_individual_registrations').delete().eq('id', s.id);
+    if (error) { toast('Error al borrar el jugador: ' + error.message, 'error'); return; }
+    setSueltos(prev => prev.filter(x => x.id !== s.id));
+    setMixElegido(prev => (prev === s.id ? null : prev));
+    setMixPropuesta(null);
+    toast('🗑️ Jugador borrado.', 'success');
+  };
+
+  // Pago en el club de un jugador suelto: su cuota (por jugador, ×1).
+  const cambiarPagoSuelto = async (s) => {
+    const pagar = s.payment_status !== 'paid';
+    if (!pagar) {
+      const ok = await confirmDialog(
+        `¿Marcar como PENDIENTE el pago de "${s.player1_name}" (${s.category})?\n\nSe borrarán el importe y la fecha de cobro guardados.`,
+        { title: 'Marcar pago pendiente', okText: 'Marcar pendiente', danger: true }
+      );
+      if (!ok) return;
+    }
+    const fee = parseFloat(tConfig.registrationFeeAmount || 0);
+    const updates = pagar
+      ? { payment_status: 'paid', paid_at: new Date().toISOString(), payment_method: 'manual', amount_paid: fee > 0 ? fee : null }
+      : { payment_status: 'pending', paid_at: null, amount_paid: null, payment_method: null };
+    const { error } = await supabase.from('tournament_individual_registrations').update(updates).eq('id', s.id);
+    if (error) { toast('Error al guardar el pago: ' + error.message, 'error'); return; }
+    setSueltos(prev => prev.map(x => (x.id === s.id ? { ...x, ...updates } : x)));
   };
 
   // Confirma o rechaza una inscripción y dispara el correo a la pareja.
@@ -1918,6 +2163,11 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
     setPickerManualR0(false); // por defecto auto-schedule completo
     setPickerUseByes(false); // por defecto: ronda previa
     setShowFormatPicker(true);
+    // Mixing: los que se apuntaron solos y aún no tienen pareja no entran.
+    const sinPareja = esIndividual ? sueltos.filter(s => !s.pareja_id).length : 0;
+    if (sinPareja > 0) {
+      toast(`Hay ${sinPareja} jugador${sinPareja === 1 ? '' : 'es'} sin pareja (se apuntaron solos): no entran en el cuadro hasta que les formes pareja en «🔀 Formar parejas».`, 'info', 9000);
+    }
   };
 
   // Aplica los formatos elegidos a tConfig y dispara la generación. La
@@ -4850,6 +5100,256 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
     );
   }
 
+  // ── Página «🔀 Formar parejas» (mixing, 7/12/2026) ──────────────────────
+  // Los jugadores que se apuntaron solos, por categoría: los que aún no tienen
+  // pareja (se les forma a mano o con la propuesta por horarios) y las parejas
+  // ya formadas (con «Deshacer»). Tarjetas en una columna, para el móvil.
+  if (showMixing) {
+    const catsTorneo = (tConfig.categories || '').split(',').map(c => c.trim()).filter(Boolean);
+    const cats = [...catsTorneo, ...[...new Set(sueltos.map(s => s.category).filter(Boolean))].filter(c => !catsTorneo.includes(c))];
+    // La elegida o, si no, la primera con alguien sin pareja.
+    const cat = cats.includes(mixCat) ? mixCat : (cats.find(c => sueltos.some(s => s.category === c && !s.pareja_id)) || cats[0] || '');
+    const deLaCat = sueltos.filter(s => s.category === cat);
+    const libres = deLaCat.filter(s => !s.pareja_id);
+    const idsParejas = [...new Set(deLaCat.filter(s => s.pareja_id).map(s => s.pareja_id))];
+    const parrilla = crearParrilla(tConfig);
+    const dur = parseInt(tConfig.matchDurationByCategory?.[cat], 10) || 60;
+    const maxNoPuede = maxHorasNoPuede(tConfig);
+    const fee = tConfig.registrationFeeEnabled ? parseFloat(tConfig.registrationFeeAmount || 0) : 0;
+    const conPrefs = (s) => ({ ...s, prefRules: s.unavailable_times || [] });
+    // Horas de la parrilla en las que les cabe un partido entero a los dos.
+    const comunes = (a, b) => matrizComunes([conPrefs(a), conPrefs(b)], parrilla, dur)[0][1];
+    const horasNo = (s) => contarHorasNoPuede(s.unavailable_times);
+    const juntosPasan = (a, b) => maxNoPuede != null
+      && contarHorasNoPuede(unirNoDisponibles(a.unavailable_times, b.unavailable_times, hoursToRanges, activeDays)) > maxNoPuede;
+    const elegido = libres.find(s => s.id === mixElegido) || null;
+    const comunesCon = {};
+    if (elegido) {
+      const otros = libres.filter(s => s.id !== elegido.id);
+      const M = matrizComunes([elegido, ...otros].map(conPrefs), parrilla, dur);
+      otros.forEach((s, i) => { comunesCon[s.id] = M[0][i + 1]; });
+    }
+    const listaLibres = elegido
+      ? [elegido, ...libres.filter(s => s.id !== elegido.id).sort((x, y) => comunesCon[y.id] - comunesCon[x.id])]
+      : libres;
+    const propuesta = mixPropuesta && mixPropuesta.cat === cat ? mixPropuesta : null;
+    const totalSinPareja = sueltos.filter(s => !s.pareja_id).length;
+
+    const chip = (bg, color, texto) => (
+      <span style={{ display: 'inline-block', padding: '0.15rem 0.5rem', borderRadius: '999px', background: bg, color, fontSize: '0.7rem', fontWeight: 800 }}>{texto}</span>
+    );
+    const chipComunes = (c) => (c === 0
+      ? chip('#FEE2E2', '#B91C1C', '⚠️ Ninguna hora en común')
+      : chip(c < 6 ? '#FEF3C7' : '#DCFCE7', c < 6 ? '#92400E' : '#15803D', `${c} h en común`));
+    const chipPago = (s) => {
+      if (!(fee > 0)) return null;
+      return s.payment_status === 'paid'
+        ? chip('#DCFCE7', '#15803D', `✓ Pagado${s.amount_paid != null ? ` · ${Number(s.amount_paid).toFixed(2)}€` : ''}`)
+        : chip('#FEF3C7', '#92400E', '⏳ Pago pendiente');
+    };
+    const btn = (bg, color, borde) => ({ padding: '0.4rem 0.75rem', borderRadius: '0.5rem', border: borde ? `1.5px solid ${borde}` : 'none', background: bg, color, fontWeight: 700, fontSize: '0.78rem', cursor: mixTrabajando ? 'wait' : 'pointer' });
+    const btnPago = (s) => (s.payment_status === 'paid' ? btn('#FEF2F2', '#DC2626') : btn('white', '#15803D', '#BBF7D0'));
+    const reglas = (s) => {
+      const r = s.unavailable_times || [];
+      if (r.length === 0) return <span style={{ fontSize: '0.74rem', color: '#16A34A', fontWeight: 700 }}>✓ Puede a cualquier hora</span>;
+      return (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.25rem', alignItems: 'center' }}>
+          <span style={{ fontSize: '0.72rem', color: '#92400E', fontWeight: 700 }}>No puede {horasNo(s)} h:</span>
+          {/* Clave = posición: el "id" de la regla viene del jugador. */}
+          {r.slice(0, 3).map((b, i) => (
+            <span key={i} style={{ fontSize: '0.68rem', color: '#B45309', background: '#FFFBEB', border: '1px solid #FDE68A', padding: '0.05rem 0.35rem', borderRadius: '0.3rem' }}>{textoRegla(b)}</span>
+          ))}
+          {r.length > 3 && <span style={{ fontSize: '0.68rem', color: '#94A3B8' }}>+{r.length - 3} más</span>}
+        </div>
+      );
+    };
+    const tarjeta = { border: '1.5px solid #E2E8F0', borderRadius: '0.9rem', padding: '0.75rem 0.9rem', background: 'white', display: 'flex', flexDirection: 'column', gap: '0.45rem' };
+
+    return (
+      <div style={{ maxWidth: '900px', margin: '0 auto', padding: '1rem' }}>
+        {bannerConflicto}
+        <button onClick={() => { setShowMixing(false); setMixElegido(null); setMixPropuesta(null); }} style={{ background: 'none', border: 'none', color: '#2563EB', fontWeight: 700, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.95rem', padding: 0, marginBottom: '1rem' }}>
+          ← Volver al torneo
+        </button>
+        <div style={{ background: 'white', borderRadius: '1.25rem', boxShadow: '0 8px 30px rgba(0,0,0,0.06)', border: '1px solid #E2E8F0', overflow: 'hidden' }}>
+          <div style={{ padding: '1.1rem 1.25rem', borderBottom: '1px solid #E2E8F0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+            <div>
+              <h2 style={{ margin: 0, fontSize: '1.3rem', fontWeight: 900, color: '#0F172A', letterSpacing: '-0.02em' }}>🔀 Formar parejas · {tConfig.name}</h2>
+              <p style={{ margin: '0.25rem 0 0', fontSize: '0.82rem', color: '#64748B' }}>
+                {sueltos.length} jugador{sueltos.length === 1 ? '' : 'es'} apuntado{sueltos.length === 1 ? '' : 's'} solo{sueltos.length === 1 ? '' : 's'} · {totalSinPareja} sin pareja
+                {fee > 0 && ` · 💳 ${fee}€ por jugador (en el club)`}
+              </p>
+              {!esIndividual && (
+                <p style={{ margin: '0.4rem 0 0', fontSize: '0.78rem', color: '#92400E', fontWeight: 600 }}>
+                  Este torneo ahora es «Por parejas»: ya no se apunta nadie solo, pero aquí siguen los que lo hicieron.
+                </p>
+              )}
+            </div>
+            <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
+              {cats.length > 1 && (
+                <label style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.78rem', color: '#475569', fontWeight: 700 }}>
+                  Categoría:
+                  <select data-mix-cat value={cat} onChange={e => { setMixCat(e.target.value); setMixElegido(null); }} style={{ padding: '0.45rem 0.7rem', borderRadius: '0.5rem', border: '1.5px solid #CBD5E1', background: 'white', color: '#0F172A', fontWeight: 700, fontSize: '0.78rem', cursor: 'pointer', maxWidth: '100%' }}>
+                    {cats.map(c => {
+                      const n = sueltos.filter(s => s.category === c && !s.pareja_id).length;
+                      return <option key={c} value={c}>{c}{n > 0 ? ` (${n} sin pareja)` : ''}</option>;
+                    })}
+                  </select>
+                </label>
+              )}
+              <button onClick={() => { setMixPropuesta(null); setMixElegido(null); cargarSueltos(); loadRegistrations(); }} disabled={loadingSueltos || mixTrabajando} style={btn('white', '#475569', '#CBD5E1')}>
+                {loadingSueltos ? 'Cargando…' : '🔄 Refrescar'}
+              </button>
+            </div>
+          </div>
+
+          <div style={{ padding: '1rem 1.25rem 1.5rem', display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+            {/* Propuesta por horarios (aún sin crear) */}
+            {propuesta ? (
+              <section data-mix-propuesta style={{ border: '2px solid #0891B2', borderRadius: '1rem', padding: '0.9rem', background: '#ECFEFF', display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+                <h3 style={{ margin: 0, fontSize: '1rem', fontWeight: 900, color: '#155E75' }}>✨ Propuesta por horarios · {cat}</h3>
+                <p style={{ margin: 0, fontSize: '0.78rem', color: '#155E75', lineHeight: 1.5 }}>
+                  Junta a los jugadores para que cada pareja tenga las máximas horas en común. Arriba, las que menos tienen. Aún no se ha creado nada.
+                </p>
+                {propuesta.parejas.map(p => (
+                  <div key={`${p.a.id}-${p.b.id}`} style={{ ...tarjeta, borderColor: p.comunes === 0 ? '#FCA5A5' : '#A5F3FC' }}>
+                    <div style={{ fontWeight: 800, color: '#0F172A' }}>{p.a.player1_name} y {p.b.player1_name}</div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.3rem' }}>
+                      {chipComunes(p.comunes)}
+                      {juntosPasan(p.a, p.b) && chip('#FEE2E2', '#B91C1C', `⛔ Juntos pasan del máximo (${maxNoPuede} h)`)}
+                    </div>
+                  </div>
+                ))}
+                {propuesta.sobra && (
+                  <p style={{ margin: 0, fontSize: '0.8rem', color: '#92400E', fontWeight: 600 }}>
+                    Son impares: se queda sin pareja <strong>{propuesta.sobra.player1_name}</strong> (el último en apuntarse).
+                  </p>
+                )}
+                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  <button data-mix-crear onClick={crearPropuesta} disabled={mixTrabajando} style={btn('#0891B2', 'white')}>
+                    {mixTrabajando ? 'Formando…' : (propuesta.parejas.length === 1 ? '✅ Crear esta pareja' : `✅ Crear estas ${propuesta.parejas.length} parejas`)}
+                  </button>
+                  <button onClick={() => setMixPropuesta(null)} disabled={mixTrabajando} style={btn('white', '#475569', '#CBD5E1')}>
+                    Descartar
+                  </button>
+                </div>
+              </section>
+            ) : libres.length >= 2 && (
+              <button data-mix-proponer onClick={() => proponerParejas(cat)} disabled={mixTrabajando} style={{ ...btn('#0891B2', 'white'), alignSelf: 'flex-start', padding: '0.6rem 1rem', fontSize: '0.85rem' }}>
+                ✨ Proponer parejas por horarios ({libres.length} sin pareja)
+              </button>
+            )}
+
+            {/* Sin pareja */}
+            <section>
+              <h3 style={{ margin: '0 0 0.6rem', fontSize: '1rem', fontWeight: 900, color: '#0F172A' }}>
+                Sin pareja · {cat || '—'} ({libres.length})
+              </h3>
+              {elegido && (
+                <p style={{ margin: '0 0 0.6rem', fontSize: '0.8rem', color: '#1E40AF', background: '#EFF6FF', border: '1px solid #BFDBFE', borderRadius: '0.6rem', padding: '0.5rem 0.75rem' }}>
+                  Elige con quién va <strong>{elegido.player1_name}</strong>: primero salen los que más horas tienen en común.
+                </p>
+              )}
+              {libres.length === 0 ? (
+                <p style={{ margin: 0, fontSize: '0.85rem', color: '#94A3B8' }}>
+                  {loadingSueltos ? 'Cargando…' : 'No hay nadie sin pareja en esta categoría.'}
+                </p>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                  {listaLibres.map(s => {
+                    const esElegido = !!elegido && s.id === elegido.id;
+                    const c = elegido && !esElegido ? comunesCon[s.id] : null;
+                    return (
+                      <div key={s.id} data-suelto={s.player1_name} style={{ ...tarjeta, borderColor: esElegido ? '#2563EB' : '#E2E8F0', background: esElegido ? '#EFF6FF' : 'white' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'baseline' }}>
+                          <span style={{ fontWeight: 800, color: '#0F172A' }}>{s.player1_name}</span>
+                          <span style={{ fontSize: '0.74rem', color: '#64748B', wordBreak: 'break-word' }}>{[s.player1_phone, s.player1_email].filter(Boolean).join(' · ')}</span>
+                        </div>
+                        {reglas(s)}
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.3rem' }}>
+                          {maxNoPuede != null && horasNo(s) > maxNoPuede && chip('#FEE2E2', '#B91C1C', `⛔ Pasa del máximo (${maxNoPuede} h)`)}
+                          {c != null && chipComunes(c)}
+                          {c != null && juntosPasan(elegido, s) && chip('#FEE2E2', '#B91C1C', `⛔ Juntos pasan del máximo (${maxNoPuede} h)`)}
+                          {s.player1_shirt_size && chip('#DBEAFE', '#1E40AF', `🎽 ${s.player1_shirt_size}`)}
+                          {chipPago(s)}
+                        </div>
+                        <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                          {!elegido && (
+                            <button onClick={() => { setMixElegido(s.id); setMixPropuesta(null); }} disabled={mixTrabajando} style={btn('#2563EB', 'white')}>Buscarle pareja</button>
+                          )}
+                          {esElegido && (
+                            <button onClick={() => setMixElegido(null)} style={btn('white', '#475569', '#CBD5E1')}>Cancelar</button>
+                          )}
+                          {elegido && !esElegido && (
+                            <button data-mix-formar onClick={() => formarParejaElegida(elegido, s)} disabled={mixTrabajando} style={btn('#16A34A', 'white')}>
+                              🔀 Formar pareja con {elegido.player1_name}
+                            </button>
+                          )}
+                          {fee > 0 && (
+                            <button onClick={() => cambiarPagoSuelto(s)} disabled={mixTrabajando} style={btnPago(s)}>
+                              {s.payment_status === 'paid' ? 'Marcar pendiente' : 'Marcar pagado'}
+                            </button>
+                          )}
+                          {!elegido && (
+                            <button onClick={() => borrarSuelto(s)} disabled={mixTrabajando} title="Borrar la inscripción de este jugador" aria-label={`Borrar a ${s.player1_name}`} style={btn('white', '#B91C1C', '#FCA5A5')}>🗑️</button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            {/* Parejas formadas */}
+            <section>
+              <h3 style={{ margin: '0 0 0.6rem', fontSize: '1rem', fontWeight: 900, color: '#0F172A' }}>
+                Parejas formadas · {cat || '—'} ({idsParejas.length})
+              </h3>
+              {idsParejas.length === 0 ? (
+                <p style={{ margin: 0, fontSize: '0.85rem', color: '#94A3B8' }}>Aún no hay parejas formadas en esta categoría.</p>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                  {idsParejas.map(pid => {
+                    const miembros = deLaCat.filter(s => s.pareja_id === pid);
+                    const [a, b] = miembros;
+                    const c = a && b ? comunes(a, b) : null;
+                    return (
+                      <div key={pid} data-pareja-formada={miembros.map(s => s.player1_name).join(' y ')} style={tarjeta}>
+                        <div style={{ fontWeight: 800, color: '#0F172A' }}>{miembros.map(s => s.player1_name).join(' y ')}</div>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.3rem' }}>
+                          {c != null && chipComunes(c)}
+                          {a && b && juntosPasan(a, b) && chip('#FEE2E2', '#B91C1C', `⛔ Juntos pasan del máximo (${maxNoPuede} h)`)}
+                          {miembros.length !== 2 && chip('#FEF3C7', '#92400E', 'Le falta un jugador: deshazla y vuelve a formarla')}
+                        </div>
+                        {fee > 0 && (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
+                            {miembros.map(s => (
+                              <div key={s.id} style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+                                <span style={{ fontSize: '0.78rem', color: '#334155', fontWeight: 700 }}>{s.player1_name}:</span>
+                                {chipPago(s)}
+                                <button onClick={() => cambiarPagoSuelto(s)} disabled={mixTrabajando} style={{ ...btnPago(s), padding: '0.2rem 0.55rem', fontSize: '0.7rem' }}>
+                                  {s.payment_status === 'paid' ? 'Marcar pendiente' : 'Marcar pagado'}
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        <div>
+                          <button data-mix-deshacer onClick={() => deshacerPareja(pid)} disabled={mixTrabajando} style={btn('white', '#B91C1C', '#FCA5A5')}>↩️ Deshacer</button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   // ── Página inline de Inscripciones ──────────────────────────────────────
   // Va ANTES de los if(phase===...) para que tenga prioridad sobre cualquier
   // fase. Cuando el admin pulsa "📋 Inscripciones" entramos en una vista
@@ -4879,6 +5379,10 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
       );
 
     const filteredRegs = regsList.filter(r => matchesFilter(r.category));
+    // Parejas formadas por el club con jugadores sueltos (mixing): el pago es
+    // de cada jugador y se lleva en «🔀 Formar parejas»; en vez de validar,
+    // rechazar o borrar, se deshacen.
+    const formadas = new Set(sueltos.filter(s => s.pareja_id).map(s => s.pareja_id));
 
     // Detección de duplicados: misma pareja (nombres normalizados, indistinto
     // el orden) inscrita >1 vez en la misma categoría. Se marca en la fila
@@ -4950,6 +5454,9 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
         // Fuera también del elenco: si no, reaparecía como "añadida
         // manualmente", contaba tallas y entraba al cuadro.
         setParticipants(prev => prev.filter(p => p.id !== reg.id));
+        // Si era una pareja formada por el club (mixing), la base de datos ya
+        // ha soltado a sus dos jugadores: lo mismo aquí.
+        setSueltos(prev => prev.map(s => (s.pareja_id === reg.id ? { ...s, pareja_id: null } : s)));
         toast('🗑️ Inscripción borrada.', 'success');
         warnIfDrawn(reg.category, 'La pareja borrada estaba en el cuadro.');
       } catch (e) {
@@ -5050,6 +5557,7 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
               <p style={{ margin: '0.25rem 0 0', fontSize: '0.85rem', color: '#64748B' }}>
                 {regsList.length} pareja{regsList.length === 1 ? '' : 's'} online
                 {manualParticipants.length > 0 && ` · ${manualParticipants.length} manual${manualParticipants.length === 1 ? '' : 'es'}`}
+                {sueltos.some(s => !s.pareja_id) && ` · 🔀 ${sueltos.filter(s => !s.pareja_id).length} jugador(es) sin pareja (en «Formar parejas»)`}
                 {tConfig.gift === 'shirt' && ' · 🎁 Camiseta'}
                 {tConfig.registrationFeeEnabled && tConfig.registrationFeeAmount > 0 && ` · 💳 ${tConfig.registrationFeeAmount}€/jugador`}
               </p>
@@ -5129,6 +5637,12 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
                       const isDup = (dupCounts[dupKey(r)] || 0) > 1;
                       const blocks = r.unavailable_times || [];
                       const totalBlockedHours = blocks.reduce((acc, b) => acc + (b.slots?.length || 0), 0);
+                      // Máximo de horas «no puede» (7/12/2026): se marcan las que ya
+                      // estaban inscritas antes de ponerlo y las que el admin les
+                      // ha cambiado las horas (la base de datos solo frena a los
+                      // jugadores). Cuenta horas distintas, como la base de datos.
+                      const maxNoPuede = maxHorasNoPuede(tConfig);
+                      const pasaDelMaximo = maxNoPuede != null && contarHorasNoPuede(blocks) > maxNoPuede;
                       return (
                       <tr key={`reg-${r.id}`} style={{ borderTop: '1px solid #F1F5F9', backgroundColor: isDup ? '#FEF2F2' : undefined }}>
                         <td style={tdCell}>
@@ -5144,9 +5658,16 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
                               </button>
                             </div>
                           )}
+                          {formadas.has(r.id) && (
+                            <div style={{ marginTop: '0.3rem' }}>
+                              <span data-formada-club style={{ display: 'inline-block', padding: '0.15rem 0.45rem', borderRadius: '999px', background: '#CFFAFE', color: '#155E75', fontSize: '0.68rem', fontWeight: 800 }}>
+                                🔀 Formada por el club
+                              </span>
+                            </div>
+                          )}
                         </td>
                         <td style={tdCell}>
-                          {tournamentCategories.length > 1 ? (
+                          {tournamentCategories.length > 1 && !formadas.has(r.id) ? (
                             <select
                               value={r.category}
                               onChange={e => changeRegCategory(r, e.target.value)}
@@ -5179,6 +5700,11 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
                           ) : (
                             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.2rem', alignItems: 'flex-start' }}>
                               <span style={{ fontSize: '0.72rem', color: '#92400E', fontWeight: 700 }}>{totalBlockedHours}h bloqueadas</span>
+                              {pasaDelMaximo && (
+                                <span data-pasa-maximo title={`Este torneo admite como máximo ${maxNoPuede} horas «no puede»`} style={{ fontSize: '0.68rem', fontWeight: 800, color: '#B91C1C', background: '#FEE2E2', padding: '0.1rem 0.45rem', borderRadius: '999px' }}>
+                                  ⛔ Pasa del máximo ({maxNoPuede} h)
+                                </span>
+                              )}
                               {blocks.slice(0, 3).map(b => (
                                 <span key={b.id || b.day} style={{ fontSize: '0.68rem', color: '#B45309', background: '#FFFBEB', border: '1px solid #FDE68A', padding: '0.1rem 0.35rem', borderRadius: '0.3rem' }}>
                                   {textoRegla(b)}
@@ -5199,7 +5725,24 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
                             <div>{r.player2_shirt_size || <span style={{ color: '#CBD5E1', fontWeight: 400 }}>—</span>}</div>
                           </td>
                         )}
-                        {tConfig.registrationFeeEnabled && (
+                        {tConfig.registrationFeeEnabled && formadas.has(r.id) && (
+                          <td style={tdCell}>
+                            {/* Mixing: paga cada jugador su cuota (en su inscripción suelta). */}
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.2rem', alignItems: 'flex-start' }}>
+                              {sueltos.filter(s => s.pareja_id === r.id).map(s => (
+                                <span key={s.id} style={{ display: 'inline-block', padding: '0.15rem 0.5rem', borderRadius: '999px', fontSize: '0.68rem', fontWeight: 800, background: s.payment_status === 'paid' ? '#DCFCE7' : '#FEF3C7', color: s.payment_status === 'paid' ? '#15803D' : '#92400E' }}>
+                                  {s.payment_status === 'paid' ? '✓' : '⏳'} {s.player1_name}
+                                </span>
+                              ))}
+                            </div>
+                          </td>
+                        )}
+                        {tConfig.registrationFeeEnabled && formadas.has(r.id) && (
+                          <td style={tdCell}>
+                            <span style={{ fontSize: '0.7rem', color: '#155E75', fontWeight: 700 }}>Cada uno paga lo suyo: en «🔀 Formar parejas»</span>
+                          </td>
+                        )}
+                        {tConfig.registrationFeeEnabled && !formadas.has(r.id) && (
                           <td style={tdCell}>
                             {(() => {
                               const colors = {
@@ -5224,7 +5767,7 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
                             })()}
                           </td>
                         )}
-                        {tConfig.registrationFeeEnabled && (
+                        {tConfig.registrationFeeEnabled && !formadas.has(r.id) && (
                           <td style={tdCell}>
                             {/* También para 'not_required' (se inscribieron
                                 antes de activar la cuota): si no, no había
@@ -5237,7 +5780,16 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
                           </td>
                         )}
                         <td style={tdCell}>
-                          {(() => {
+                          {formadas.has(r.id) ? (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem', alignItems: 'flex-start' }}>
+                              <span style={{ display: 'inline-block', padding: '0.2rem 0.55rem', borderRadius: '999px', fontSize: '0.72rem', fontWeight: 800, background: '#DCFCE7', color: '#15803D' }}>
+                                ✓ Confirmada
+                              </span>
+                              <button onClick={() => deshacerPareja(r.id)} disabled={mixTrabajando} title="Los dos jugadores vuelven a estar sin pareja" style={{ padding: '0.25rem 0.55rem', borderRadius: '0.4rem', border: '1px solid #FCA5A5', background: 'white', color: '#B91C1C', fontWeight: 700, fontSize: '0.7rem', cursor: 'pointer' }}>
+                                ↩️ Deshacer pareja
+                              </button>
+                            </div>
+                          ) : (() => {
                             const cs = r.confirmation_status || 'pending';
                             const palette = {
                               pending:   { bg: '#FEF3C7', color: '#92400E', label: '⏳ Pendiente' },
@@ -5828,6 +6380,53 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
                 <option value={1}>1 — No puede coincidir con otro partido suyo</option>
                 <option value={2}>2 — Puede jugar en ambas categorías a la vez</option>
               </select>
+            </div>
+
+            {/* ── Tipo de inscripción online (mixing, 7/12/2026) ── */}
+            <div style={{ padding: '1rem', backgroundColor: '#EFF6FF', borderRadius: '0.75rem', border: '1px solid #BFDBFE' }}>
+              <label htmlFor="tipo-inscripcion" style={{ display: 'block', marginBottom: '0.4rem', fontSize: '0.85rem', fontWeight: 800, color: '#1E3A8A' }}>
+                👥 Tipo de inscripción online
+              </label>
+              <p style={{ margin: '0 0 0.6rem', fontSize: '0.75rem', color: '#1D4ED8', lineHeight: 1.5 }}>
+                <strong>Por parejas</strong>: cada pareja se apunta junta, como siempre. <strong>Individual (mixing)</strong>: cada jugador se apunta solo y tú formas las parejas en «🔀 Formar parejas».
+              </p>
+              <select
+                id="tipo-inscripcion"
+                value={esIndividual ? 'individual' : 'parejas'}
+                onChange={e => setTConfig({ ...tConfig, registrationMode: e.target.value === 'individual' ? 'individual' : null })}
+                style={{ width: '100%', padding: '0.6rem 0.75rem', borderRadius: '0.625rem', border: '1.5px solid #BFDBFE', fontSize: '0.875rem', cursor: 'pointer', backgroundColor: 'white', color: '#0F172A' }}
+              >
+                <option value="parejas">Por parejas</option>
+                <option value="individual">Individual (mixing): cada jugador se apunta solo</option>
+              </select>
+              {esIndividual && (
+                <p style={{ margin: '0.6rem 0 0', fontSize: '0.75rem', color: '#1E3A8A', lineHeight: 1.5 }}>
+                  Cada jugador deja su nombre, correo, teléfono y las horas en las que no puede. Si hay cuota, es por jugador y se paga en el club: la pasarela con tarjeta cobra por pareja.
+                </p>
+              )}
+            </div>
+
+            {/* ── Máximo de horas «no puede» (7/12/2026) ── */}
+            <div style={{ padding: '1rem', backgroundColor: '#FEF2F2', borderRadius: '0.75rem', border: '1px solid #FECACA' }}>
+              <label htmlFor="max-horas-no-puede" style={{ display: 'block', marginBottom: '0.4rem', fontSize: '0.85rem', fontWeight: 800, color: '#991B1B' }}>
+                ⛔ Máximo de horas «no puede»
+              </label>
+              <p style={{ margin: '0 0 0.6rem', fontSize: '0.75rem', color: '#B91C1C', lineHeight: 1.5 }}>
+                Si una pareja (o un jugador, en la inscripción individual) marca más horas en las que no puede jugar, no podrá inscribirse online. Déjalo vacío para no poner límite.
+              </p>
+              <input
+                id="max-horas-no-puede"
+                type="number" min="1" max="9999" step="1" inputMode="numeric"
+                placeholder="Sin límite"
+                value={tConfig.maxUnavailableHours ?? ''}
+                onChange={e => {
+                  // Entero de 1 a 9999 (lo mismo que acepta la base de datos);
+                  // vacío o fuera de rango = sin límite.
+                  const v = parseInt(e.target.value, 10);
+                  setTConfig({ ...tConfig, maxUnavailableHours: Number.isFinite(v) && v >= 1 && v <= 9999 ? v : null });
+                }}
+                style={{ width: '100%', padding: '0.6rem 0.75rem', borderRadius: '0.625rem', border: '1.5px solid #FECACA', fontSize: '0.875rem', backgroundColor: 'white', color: '#0F172A', boxSizing: 'border-box' }}
+              />
             </div>
 
             {/* ── Regalo por inscripción ── */}
@@ -6660,6 +7259,14 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
                 📋 Inscripciones
               </button>
             )}
+            {publishedId && (esIndividual || sueltos.length > 0) && (() => {
+              const sinPareja = sueltos.filter(s => !s.pareja_id).length;
+              return (
+                <button data-abrir-mixing onClick={abrirMixing} title="Jugadores que se han apuntado solos: forma las parejas" style={{ padding: '0.5rem 1rem', borderRadius: '0.75rem', backgroundColor: '#0891B2', color: 'white', border: 'none', fontWeight: 700, fontSize: '0.8rem', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                  🔀 Formar parejas{sinPareja > 0 ? ` (${sinPareja} sin pareja)` : ''}
+                </button>
+              );
+            })()}
             <button
               onClick={() => setShowSeedsPanel(true)}
               disabled={participants.length < 2}
