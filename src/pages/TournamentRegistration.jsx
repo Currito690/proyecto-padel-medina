@@ -334,9 +334,22 @@ export default function TournamentRegistration() {
     if (!cell) return null;
     return { day: cell.getAttribute('data-day'), hour: cell.getAttribute('data-hour') };
   };
+  // Tras un TOQUE, el móvil manda además a la misma celda los eventos de ratón
+  // «de compatibilidad» (mousedown, mouseup, click). Sin esto, el toque marcaba
+  // la celda y ese mousedown la volvía a desmarcar: de una en una no se podía
+  // marcar nada, solo arrastrando (8/12/2026). Así que el ratón no cuenta
+  // durante un momento (1 s, con la hora de cada evento) después de tocar la
+  // rejilla. preventDefault() no sirve: React pone los touchstart como pasivos.
+  const ultimoToqueRef = useRef(-Infinity);
+  const ratonDeUnToque = (e) => e.timeStamp - ultimoToqueRef.current < 1000;
   const handleGridTouchStart = (e) => {
+    ultimoToqueRef.current = e.timeStamp;
     const c = cellFromTouch(e.touches[0]);
     if (c) handleCellMouseDown(c.day, c.hour);
+  };
+  const handleGridTouchEnd = (e) => {
+    ultimoToqueRef.current = e.timeStamp;
+    setGridDragging(false);
   };
   const handleGridTouchMove = (e) => {
     if (!gridDragging) return;
@@ -1162,8 +1175,8 @@ export default function TournamentRegistration() {
               style={{ overflowX: 'auto', borderRadius: '0.75rem', border: '1px solid #E2E8F0' }}
               onTouchStart={handleGridTouchStart}
               onTouchMove={handleGridTouchMove}
-              onTouchEnd={() => setGridDragging(false)}
-              onTouchCancel={() => setGridDragging(false)}
+              onTouchEnd={handleGridTouchEnd}
+              onTouchCancel={handleGridTouchEnd}
             >
               <table style={{ borderCollapse: 'collapse', width: '100%', fontSize: '0.72rem', userSelect: 'none' }}>
                 <thead>
@@ -1189,8 +1202,8 @@ export default function TournamentRegistration() {
                               data-grid-cell={isValid ? '1' : undefined}
                               data-day={day}
                               data-hour={hour}
-                              onMouseDown={isValid ? () => handleCellMouseDown(day, hour) : undefined}
-                              onMouseEnter={isValid ? () => handleCellMouseEnter(day, hour) : undefined}
+                              onMouseDown={isValid ? (e) => { if (!ratonDeUnToque(e)) handleCellMouseDown(day, hour); } : undefined}
+                              onMouseEnter={isValid ? (e) => { if (!ratonDeUnToque(e)) handleCellMouseEnter(day, hour); } : undefined}
                               style={{
                                 height: '24px',
                                 borderRadius: '4px',
