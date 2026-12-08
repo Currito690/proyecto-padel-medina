@@ -6,14 +6,27 @@
 // `individual` (7/12/2026): jugador que se apunta solo a un torneo de
 // «mixing»; el mismo correo en singular y explicando que el club le buscará
 // pareja. Sin él, el correo de siempre a la pareja.
+//
+// `americano` (8/12/2026): jugador suelto de un AMERICANO. Las parejas
+// cambian en cada ronda, así que el club no «forma las parejas»: la nota
+// explica cómo se juega y que el aviso llega al publicar las rondas.
 
 const CONTACTO = 'info@padelmedina.com';
+
+const NOTA_AMERICANO = 'Es un americano: en cada ronda cambias de compañero y de rivales, y cada juego que gana tu pareja suma para ti. Cuando el club publique las rondas te avisaremos por correo para que veas tus partidos y sus horarios.';
 
 export function asuntoInscripcionRecibida(torneo: string, categoria: string, individual = false): string {
   return `Hemos recibido ${individual ? 'tu' : 'vuestra'} inscripción – ${torneo} (${categoria})`;
 }
 
-function textos(nombre: string, individual: boolean) {
+function textos(nombre: string, individual: boolean, americano: boolean) {
+  if (americano) {
+    return {
+      titulo: '¡Genial! Hemos recibido tu inscripción',
+      saludo: `Hola <strong style="color:#0F172A">${nombre}</strong>, gracias por apuntarte. Tu inscripción ya está registrada.`,
+      nota: `💡 ${NOTA_AMERICANO}`,
+    };
+  }
   return individual
     ? {
       titulo: '¡Genial! Hemos recibido tu inscripción',
@@ -27,8 +40,8 @@ function textos(nombre: string, individual: boolean) {
     };
 }
 
-export function htmlInscripcionRecibida(pareja: string, torneo: string, categoria: string, individual = false): string {
-  const t = textos(pareja, individual);
+export function htmlInscripcionRecibida(pareja: string, torneo: string, categoria: string, individual = false, americano = false): string {
+  const t = textos(pareja, individual, americano);
   return `<!DOCTYPE html>
 <html lang="es">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -76,7 +89,18 @@ export function htmlInscripcionRecibida(pareja: string, torneo: string, categori
 </html>`;
 }
 
-export function textoInscripcionRecibida(pareja: string, torneo: string, categoria: string, individual = false): string {
+export function textoInscripcionRecibida(pareja: string, torneo: string, categoria: string, individual = false, americano = false): string {
+  if (americano) {
+    return [
+      `¡Genial! Hemos recibido tu inscripción, ${pareja}.`,
+      '',
+      `Torneo: ${torneo}`,
+      `Categoría: ${categoria}`,
+      '',
+      NOTA_AMERICANO,
+      `¿Dudas? Escríbenos a ${CONTACTO}`,
+    ].join('\n');
+  }
   return (individual
     ? [
       `¡Genial! Hemos recibido tu inscripción, ${pareja}.`,

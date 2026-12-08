@@ -118,7 +118,34 @@ function esSuelto(p: RegistrationPayload): boolean {
   return !p.player2Name && !p.player2Email && !p.player2Phone;
 }
 
-function buildHtml(p: RegistrationPayload): string {
+// ¿El jugador suelto se ha apuntado a un AMERICANO (8/12/2026)? Ahí las
+// parejas cambian en cada ronda: ni el club «forma las parejas» ni hay que
+// usar «Formar parejas», y los dos correos lo dicen de otra forma. La llamada
+// no trae el formato del torneo: se busca la fila recién apuntada (igual que
+// en avisarPareja) y la config de su torneo. Si no se puede saber, false: los
+// textos del mixing, como hasta ahora.
+async function sueltoDeAmericano(p: RegistrationPayload): Promise<boolean> {
+  const url = Deno.env.get('SUPABASE_URL') || '';
+  const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
+  if (!url || !serviceKey) return false;
+  const headers = { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` };
+  const desde = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+  const res = await fetch(`${url}/rest/v1/tournament_individual_registrations?select=tournament_id`
+    + `&player1_name=eq.${encodeURIComponent(p.player1Name)}`
+    + `&category=eq.${encodeURIComponent(p.category)}`
+    + `&created_at=gte.${encodeURIComponent(desde)}&order=created_at.desc&limit=1`, { headers });
+  const filas = await res.json().catch(() => []);
+  const torneoId = Array.isArray(filas) ? filas[0]?.tournament_id : null;
+  if (!torneoId) return false;
+  // Solo las dos claves de la config (no la config entera, que lleva las rondas).
+  const rt = await fetch(`${url}/rest/v1/tournaments?id=eq.${encodeURIComponent(torneoId)}`
+    + '&select=config->>registrationMode,config->>mixingFormat', { headers });
+  const torneos = await rt.json().catch(() => []);
+  const t = Array.isArray(torneos) ? torneos[0] : null;
+  return t?.registrationMode === 'individual' && t?.mixingFormat === 'americano';
+}
+
+function buildHtml(p: RegistrationPayload, americano = false): string {
   const individual = esSuelto(p);
   const couple = individual ? `${p.player1Name} (se apunta solo)` : `${p.player1Name} y ${p.player2Name}`;
   const contact1 = [p.player1Phone, p.player1Email].filter(Boolean).join(' · ');
@@ -171,7 +198,9 @@ function buildHtml(p: RegistrationPayload): string {
         </a>
       </td></tr></table>` : ''}
       <p style="color:#94A3B8;margin:18px 0 0;font-size:12px;line-height:1.5">
-        ${individual
+        ${americano
+          ? 'Se ha apuntado al americano: ya sale en «🎾 Americano» del panel de admin y entrará en las rondas cuando las repartas.'
+          : individual
           ? 'Se ha apuntado solo (mixing): fórmale pareja en «Formar parejas» del panel de admin para que entre en el cuadro.'
           : 'Recuerda confirmar la pareja en el panel de admin para que entre en el cuadro.'}
       </p>
@@ -186,7 +215,7 @@ function buildHtml(p: RegistrationPayload): string {
 </html>`;
 }
 
-async function avisarPareja(p: RegistrationPayload): Promise<void> {
+async function avisarPareja(p: RegistrationPayload, americano = false): Promise<void> {
   const url = Deno.env.get('SUPABASE_URL') || '';
   const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
   if (!url || !serviceKey) { console.warn('Sin SUPABASE_URL/clave: no se avisa a la pareja'); return; }
@@ -218,8 +247,8 @@ async function avisarPareja(p: RegistrationPayload): Promise<void> {
   const r = await enviarCorreo({
     to: para,
     subject: asuntoInscripcionRecibida(p.tournamentName, p.category, individual),
-    html: htmlInscripcionRecibida(escapeHtml(pareja), escapeHtml(p.tournamentName), escapeHtml(p.category), individual),
-    text: textoInscripcionRecibida(pareja, p.tournamentName, p.category, individual),
+    html: htmlInscripcionRecibida(escapeHtml(pareja), escapeHtml(p.tournamentName), escapeHtml(p.category), individual, americano),
+    text: textoInscripcionRecibida(pareja, p.tournamentName, p.category, individual, americano),
   });
   if (r.ok) console.log(`Tournament email (received) sent to ${para.join(',')} via ${r.via}`);
   else console.error('Correo de inscripción recibida a la pareja fallido:', r.error);
@@ -258,13 +287,23 @@ Deno.serve(async (req: Request) => {
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
     }
+    // Suelto de un americano: otros textos en los dos correos. Si la consulta
+    // falla, los del mixing (el aviso al club sale igual).
+    let americano = false;
+    if (individual) {
+      try {
+        americano = await sueltoDeAmericano(payload);
+      } catch (e) {
+        console.warn('No se ha podido saber si el torneo es un americano:', e);
+      }
+    }
 
     // Asunto sin emojis (algunos filtros — Hotmail incluido — penalizan
     // emojis en el subject de remitentes con poca reputación).
     const subject = individual
       ? `Nueva inscripcion individual - ${payload.tournamentName} (${payload.category})`
       : `Nueva inscripcion - ${payload.tournamentName} (${payload.category})`;
-    const html = buildHtml(payload);
+    const html = buildHtml(payload, americano);
     // Versión texto plano. Resend la usa para multipart/alternative, lo que
     // mejora bastante la deliverability en clientes corporativos / Hotmail.
     const payText = payload.paymentStatus === 'paid' ? 'Pagado'
@@ -293,7 +332,9 @@ Deno.serve(async (req: Request) => {
         ? `Pago: ${payText}${methodText}${payload.amount != null ? ` (${Number(payload.amount).toFixed(2)} EUR)` : ''}`
         : '',
       '',
-      individual
+      americano
+        ? 'Se ha apuntado al americano: ya sale en "Americano" del panel de admin y entrara en las rondas cuando las repartas.'
+        : individual
         ? 'Se ha apuntado solo (mixing): formale pareja en "Formar parejas" del panel de admin para que entre en el cuadro.'
         : 'Recuerda confirmar la pareja en el panel de admin para que entre en el cuadro.',
       payload.registrationsUrl ? payload.registrationsUrl : '',
@@ -317,7 +358,7 @@ Deno.serve(async (req: Request) => {
     // acepta llamadas sin secreto y así nadie puede usarla para escribir a
     // direcciones que no se han inscrito. Si falla, el aviso al club sigue.
     try {
-      await avisarPareja(payload);
+      await avisarPareja(payload, americano);
     } catch (e) {
       console.error('Correo de inscripción recibida a la pareja fallido:', e);
     }
