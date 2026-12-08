@@ -1,9 +1,15 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { descargarBlob } from '../utils/descargas';
 import { jsPDF } from 'jspdf';
 import { supabase } from '../services/supabase';
 import { useAuth } from '../context/AuthContext';
 import { toast, confirmDialog } from '../utils/notify';
 import { hayGpsNativo, pedirUbicacionNativa, leerVueltaNativa } from '../utils/gpsNativo';
+import { dudaFichaje, cuandoFue, jornadaDe, inicioJornada, esSalidaOlvido } from '../utils/dudaFichaje';
+import {
+  entrenoPagado, pagadosDeEntreno, reservaPagada,
+  crearGuardiaRefresco, conGuardia, metodoTrasPulsar, pagosConAlumno, faltaFuncionRpc, REFRESCO_AUTO_MS,
+} from '../utils/entrenos';
 
 const horaDe = (iso) => new Date(iso).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
 
@@ -54,18 +60,18 @@ function formatLong(ymd) {
 
 // Mismos colores que el horario del admin: azul = pagada con tarjeta/bizum,
 // rojo = pago en club / manual, gris = bloqueada, morado = entreno.
+// Solo DOS colores de cobro: verde = pagado, rojo = sin pagar. Vale igual para
+// una reserva de pista y para un entreno. Bloqueada = gris.
 const TIPO = {
-  reservaOnline: { label: 'Reservada', emoji: '💳', bg: '#EFF6FF', border: '#93C5FD', color: '#2563EB' },
-  reserva: { label: 'Reservada', emoji: '🎾', bg: '#FEF2F2', border: '#FCA5A5', color: '#DC2626' },
+  pagado: { label: 'Pagado', emoji: '✅', bg: '#F0FDF4', border: '#86EFAC', color: '#15803D' },
+  impago: { label: 'Sin pagar', emoji: '❌', bg: '#FEF2F2', border: '#FCA5A5', color: '#DC2626' },
   bloqueo: { label: 'Bloqueada', emoji: '🔒', bg: '#F1F5F9', border: '#CBD5E1', color: '#64748B' },
-  entreno: { label: 'Entreno', emoji: '🏋️', bg: '#FAF5FF', border: '#D8B4FE', color: '#9333EA' },
 };
 
 const LEYENDA = [
-  { label: 'Tarjeta / Bizum', t: TIPO.reservaOnline },
-  { label: 'Club / Manual', t: TIPO.reserva },
+  { label: 'Pagado', t: TIPO.pagado },
+  { label: 'Sin pagar', t: TIPO.impago },
   { label: 'Bloqueada', t: TIPO.bloqueo },
-  { label: 'Entreno', t: TIPO.entreno },
 ];
 
 // Cómo se pagó la reserva (mismas etiquetas que en el panel del admin)
@@ -79,6 +85,76 @@ const METODO = {
 
 const AVISO_GPS_KEY = 'monitor_aviso_gps';
 
+// Agenda de un día por pistas: reservas (con su cobro y los pagos de cada
+// jugador), bloqueos y entrenos. completa = false si falló alguna lectura (el
+// refresco automático entonces no la aplica y se queda con lo que había).
+async function leerAgendaDia(d) {
+  const [bk, bl, ct] = await Promise.all([
+    supabase.from('bookings').select('id, court_id, time_slot, observaciones, status, user_id, metodo_pago, cobro_confirmado, pagos_jugadores, payment_type, split_paid, created_at').eq('date', d),
+    supabase.from('blocked_slots').select('court_id, time_slot, tipo, entreno_grupo').eq('date', d),
+    supabase.from('courts').select('id, name'),
+  ]);
+  let completa = !bk.error && !bl.error && !ct.error;
+
+  // Nombres de quienes reservaron (para mostrárselos al monitor).
+  const userIds = [...new Set((bk.data || []).map((b) => b.user_id).filter(Boolean))];
+  let nameById = {};
+  if (userIds.length) {
+    const { data: profs, error } = await supabase.from('profiles').select('id, name').in('id', userIds);
+    if (error) completa = false;
+    nameById = Object.fromEntries((profs || []).map((p) => [p.id, p.name]));
+  }
+
+  const byCourt = {};
+  (ct.data || []).forEach((c) => { byCourt[c.id] = { id: c.id, name: c.name, slots: [] }; });
+  const ensure = (cid) => byCourt[cid] || (byCourt[cid] = { id: cid, name: 'Pista', slots: [] });
+  (bk.data || []).forEach((b) => {
+    if (b.status === 'cancelled') return;
+    // Holds 'pendiente_pago' solo cuentan 15 min (jugador pagando en el banco)
+    if (b.status === 'pendiente_pago' && (Date.now() - new Date(b.created_at).getTime()) > 15 * 60 * 1000) return;
+    const who = b.status === 'pendiente_pago' ? '⏳ Pago en curso' : (b.observaciones || nameById[b.user_id] || '');
+    ensure(b.court_id).slots.push({
+      time: b.time_slot, tipo: 'reserva', note: who, metodo: b.metodo_pago,
+      bookingId: b.id, cobro: !!b.cobro_confirmado, esHold: b.status === 'pendiente_pago',
+      paymentType: b.payment_type, splitPaid: b.split_paid,
+      pagos: Array.isArray(b.pagos_jugadores) ? b.pagos_jugadores : [],
+      pagada: reservaPagada({ metodo: b.metodo_pago, cobroConfirmado: b.cobro_confirmado, esHold: b.status === 'pendiente_pago', paymentType: b.payment_type, splitPaid: b.split_paid }),
+    });
+  });
+  (bl.data || []).forEach((s) => {
+    const GRUPO = { individual: 'Individual', grupo2: 'Grupo 2', grupo3: 'Grupo 3', grupo4: 'Grupo 4' };
+    ensure(s.court_id).slots.push({
+      time: s.time_slot,
+      tipo: s.tipo === 'entreno' ? 'entreno' : 'bloqueo',
+      note: s.tipo === 'entreno' ? (GRUPO[s.entreno_grupo] || '') : '',
+      grupo: s.entreno_grupo || null,
+    });
+  });
+  const lista = Object.values(byCourt).sort((a, b) => a.name.localeCompare(b.name, 'es', { numeric: true }));
+  lista.forEach((c) => c.slots.sort((a, b) => (a.time || '').localeCompare(b.time || '')));
+  return { lista, completa };
+}
+
+// Clases que el monitor ha confirmado ese día ("courtId|time" → { personas,
+// precio, pagos }). Los pagos los marcan él y el admin. null si falla la lectura.
+async function leerClasesDia(userId, d) {
+  const { data, error } = await supabase
+    .from('clases_monitor')
+    .select('*')
+    .eq('user_id', userId)
+    .eq('date', d);
+  if (error) return null;
+  const m = {};
+  (data || []).forEach(c => {
+    m[`${c.court_id}|${c.time_slot}`] = {
+      personas: c.personas,
+      precio: c.precio != null ? Number(c.precio) : null,
+      pagos: Array.isArray(c.pagos) ? c.pagos : [],
+    };
+  });
+  return m;
+}
+
 // Dentro de la app de Android (o de la PWA instalada) no hay barra de
 // direcciones ni ajustes de navegador a los que mandar al trabajador.
 const enApp = typeof window !== 'undefined'
@@ -90,49 +166,21 @@ export default function MonitorView() {
   const [courts, setCourts] = useState([]); // [{id,name,slots:[{time,tipo,note}]}]
   const [loading, setLoading] = useState(true);
 
+  // Clases (entrenos) de cada día leído, por su fecha. La pregunta «¿Llegas o
+  // te vas?» usa las de la JORNADA (de madrugada, las de ayer) aunque la vista
+  // ya haya saltado de día, y nunca las de otro día por una respuesta que llega
+  // tarde.
+  const entrenosDiaRef = useRef({}); // 'AAAA-MM-DD' -> ['16:00 - 17:00', ...]
+  const guardarEntrenosDia = (d, lista) => {
+    entrenosDiaRef.current[d] = lista.flatMap(c => c.slots.filter(s => s.tipo === 'entreno').map(s => s.time));
+  };
+
   const load = useCallback(async (d) => {
     setLoading(true);
     try {
-      const [bk, bl, ct] = await Promise.all([
-        supabase.from('bookings').select('id, court_id, time_slot, observaciones, status, user_id, metodo_pago, cobro_confirmado, pagos_jugadores, created_at').eq('date', d),
-        supabase.from('blocked_slots').select('court_id, time_slot, tipo, entreno_grupo').eq('date', d),
-        supabase.from('courts').select('id, name'),
-      ]);
-
-      // Nombres de quienes reservaron (para mostrárselos al monitor).
-      const userIds = [...new Set((bk.data || []).map((b) => b.user_id).filter(Boolean))];
-      let nameById = {};
-      if (userIds.length) {
-        const { data: profs } = await supabase.from('profiles').select('id, name').in('id', userIds);
-        nameById = Object.fromEntries((profs || []).map((p) => [p.id, p.name]));
-      }
-
-      const byCourt = {};
-      (ct.data || []).forEach((c) => { byCourt[c.id] = { id: c.id, name: c.name, slots: [] }; });
-      const ensure = (cid) => byCourt[cid] || (byCourt[cid] = { id: cid, name: 'Pista', slots: [] });
-      (bk.data || []).forEach((b) => {
-        if (b.status === 'cancelled') return;
-        // Holds 'pendiente_pago' solo cuentan 15 min (jugador pagando en el banco)
-        if (b.status === 'pendiente_pago' && (Date.now() - new Date(b.created_at).getTime()) > 15 * 60 * 1000) return;
-        const who = b.status === 'pendiente_pago' ? '⏳ Pago en curso' : (b.observaciones || nameById[b.user_id] || '');
-        ensure(b.court_id).slots.push({
-          time: b.time_slot, tipo: 'reserva', note: who, metodo: b.metodo_pago,
-          bookingId: b.id, cobro: !!b.cobro_confirmado, esHold: b.status === 'pendiente_pago',
-          pagos: Array.isArray(b.pagos_jugadores) ? b.pagos_jugadores : [],
-        });
-      });
-      (bl.data || []).forEach((s) => {
-        const GRUPO = { individual: 'Individual', grupo2: 'Grupo 2', grupo3: 'Grupo 3', grupo4: 'Grupo 4' };
-        ensure(s.court_id).slots.push({
-          time: s.time_slot,
-          tipo: s.tipo === 'entreno' ? 'entreno' : 'bloqueo',
-          note: s.tipo === 'entreno' ? (GRUPO[s.entreno_grupo] || '') : '',
-          grupo: s.entreno_grupo || null,
-        });
-      });
-      const list = Object.values(byCourt).sort((a, b) => a.name.localeCompare(b.name, 'es', { numeric: true }));
-      list.forEach((c) => c.slots.sort((a, b) => (a.time || '').localeCompare(b.time || '')));
-      setCourts(list);
+      const { lista, completa } = await leerAgendaDia(d);
+      setCourts(lista);
+      if (completa) guardarEntrenosDia(d, lista);
     } catch {
       setCourts([]);
     } finally {
@@ -145,17 +193,26 @@ export default function MonitorView() {
   // ── Fichaje (control horario del trabajador) ────────────────────────────
   // La HORA la pone el servidor (default now() en BD); aquí solo se captura
   // la ubicación GPS del dispositivo al fichar.
-  const [fichajes, setFichajes] = useState([]); // los de HOY
+  const [fichajes, setFichajes] = useState([]); // los de la ventana (desdeFichajes)
   const [fichando, setFichando] = useState(false);
+  // false hasta la primera lectura de los fichajes (o hasta rendirse): sin
+  // ellos no se sabe si hay que preguntar, así que no se deja confirmar la firma.
+  const [fichajesListos, setFichajesListos] = useState(false);
+  // Cada error al guardar que deja abierto el panel de firma: la pregunta que
+  // hubiera se descarta y se vuelve a calcular con la lista recargada.
+  const [erroresFichaje, setErroresFichaje] = useState(0);
 
-  // Desde cuándo cuentan los fichajes "de hoy": medianoche LOCAL en ISO (el
-  // literal "T00:00:00" a secas lo interpreta Postgres como UTC y se comería
-  // los de 00:00-02:00 españolas), PERO nunca menos de 12h atrás — así una
-  // salida pasada la medianoche (entrada 23:00 → salida 00:30) sigue viendo
-  // su entrada y el turno se puede cerrar.
+  // Desde cuándo cuentan los fichajes: medianoche LOCAL en ISO (el literal
+  // "T00:00:00" a secas lo interpreta Postgres como UTC y se comería los de
+  // 00:00-02:00 españolas), PERO nunca menos de 12h atrás — así una salida
+  // pasada la medianoche (entrada 23:00 → salida 00:30) sigue viendo su
+  // entrada. Y de madrugada (antes de las 5:00), desde las 5:00 de ayer: en
+  // una noche de torneo (entrada 08:20 → salida 01:47) la salida tiene que
+  // ver su entrada; con 12 h a secas se guardaba como entrada.
   const desdeFichajes = () => {
+    const ahora = Date.now();
     const medianoche = new Date(`${toYMD(new Date())}T00:00:00`).getTime();
-    return new Date(Math.min(medianoche, Date.now() - 12 * 3600 * 1000)).toISOString();
+    return new Date(Math.min(medianoche, ahora - 12 * 3600 * 1000, inicioJornada(ahora))).toISOString();
   };
 
   const retryFichajesRef = useRef(null);
@@ -177,15 +234,28 @@ export default function MonitorView() {
     if (error) {
       // Red inestable (datos móviles): un único reintento a los 4s para que
       // el botón de entrada/salida no se quede con un estado viejo
-      if (!reintento) setTimeout(() => loadFichajes(true), 4000);
+      if (!reintento) retryFichajesRef.current = setTimeout(() => loadFichajes(true), 4000);
+      else setFichajesListos(true); // sin lista: se ficha como siempre (sin pregunta)
       return;
     }
     setFichajes(data || []);
+    setFichajesListos(true);
   }, [user?.id]);
   useEffect(() => {
     loadFichajes();
     const ref = retryFichajesRef;
-    return () => clearTimeout(ref.current); // sin reintentos huérfanos al salir
+    // Con la red «zombi» la lectura puede no volver nunca: a los 8 s se deja
+    // fichar igualmente (como antes, sin pregunta)
+    const tope = setTimeout(() => setFichajesListos(true), 8000);
+    // Al volver a la app (que en el móvil no se recarga), la lista al día:
+    // la pregunta no puede hacerse con los fichajes de ayer
+    const alVolver = () => { if (document.visibilityState === 'visible') loadFichajes(); };
+    document.addEventListener('visibilitychange', alVolver);
+    return () => {
+      clearTimeout(ref.current); // sin reintentos huérfanos al salir
+      clearTimeout(tope);
+      document.removeEventListener('visibilitychange', alVolver);
+    };
   }, [loadFichajes]);
 
   // Vuelta desde la pantalla nativa de ubicación de la app Android: trae la
@@ -216,9 +286,36 @@ export default function MonitorView() {
   const ultimoFichaje = fichajesReales[fichajesReales.length - 1];
   const trabajando = ultimoFichaje?.tipo === 'entrada';
 
+  // Los chips enseñan lo de siempre (desde medianoche, o las últimas 12 h de
+  // madrugada) y, además, la entrada que siga abierta aunque sea más antigua:
+  // es la que hace que el botón diga «Firmar salida».
+  const inicioLista = Math.min(new Date(`${toYMD(new Date())}T00:00:00`).getTime(), Date.now() - 12 * 3600 * 1000);
+  const fichajesLista = fichajes.filter(f => new Date(f.fichado_at).getTime() >= inicioLista
+    || (trabajando && f.id === ultimoFichaje.id));
+
   // El fichaje NO es un simple botón: el trabajador debe FIRMAR. El botón abre
   // el panel de firma y solo al confirmar la firma se registra (con GPS+hora).
   const [firmando, setFirmando] = useState(false); // tipo pendiente: 'entrada'|'salida'|null
+
+  // Lo que había en pantalla al abrir la firma, con la lista ya leída: el
+  // último fichaje firmado (su id) y lo que tocaba. Si mientras firma la lista
+  // cambia (llega un fichaje que la pantalla no tenía), el panel se cierra en
+  // vez de cambiar de sentido en silencio; y al guardar se comprueba con el
+  // servidor que ese último fichaje sigue siendo el mismo (no solo el sentido:
+  // tras un error de red, un fichaje que sí llegó tiene el mismo sentido).
+  const basePanelRef = useRef(null); // { ultId, tipo }
+  const idUltimo = ultimoFichaje?.id ?? null;
+  useEffect(() => {
+    if (!firmando) { basePanelRef.current = null; return; }
+    if (!fichajesListos) return;
+    const base = basePanelRef.current;
+    if (!base) { basePanelRef.current = { ultId: idUltimo, tipo: trabajando ? 'salida' : 'entrada' }; return; }
+    if (base.ultId !== idUltimo && !fichando) {
+      basePanelRef.current = null;
+      setFirmando(false);
+      toast('Tus fichajes se han actualizado mientras firmabas: revísalos y, si hace falta, vuelve a fichar', 'warning', 8000);
+    }
+  }, [firmando, fichajesListos, idUltimo, trabajando, fichando]);
 
   // ── Permiso de ubicación: si el navegador lo tiene BLOQUEADO, los fichajes
   // salen sin 📍 y nadie sabía por qué. Aquí se comprueba y se avisa claro.
@@ -317,8 +414,23 @@ export default function MonitorView() {
       if (seFue) return; // la app toma el control; volvemos con la posición
       setFichando(false);
     }
+    loadFichajes(); // mientras firma, la lista al día (de ella sale la pregunta)
     setFirmando(true);
   };
+
+  // De madrugada la jornada sigue siendo la de ayer, pero la vista ya enseña
+  // el día nuevo (y en la app Android la página se recarga al firmar): las
+  // clases de la jornada se leen aparte para la pregunta «¿Llegas o te vas?».
+  useEffect(() => {
+    const jornada = jornadaDe(Date.now());
+    if (jornada === toYMD(new Date()) || entrenosDiaRef.current[jornada]) return undefined;
+    let cancelado = false;
+    supabase.from('blocked_slots').select('time_slot').eq('tipo', 'entreno').eq('date', jornada)
+      .then(({ data, error }) => {
+        if (!cancelado && !error) entrenosDiaRef.current[jornada] = (data || []).map(b => b.time_slot);
+      });
+    return () => { cancelado = true; };
+  }, [firmando]);
 
   const cerrarAvisoGps = (activar) => {
     // Se guarda QUÉ contestó, no solo que lo vio: "Ahora no" no puede dejarle
@@ -453,7 +565,10 @@ export default function MonitorView() {
     finally { clearTimeout(tid); }
   };
 
-  const registrarFichaje = async (firmaDataUrl) => {
+  // elegido: 'entrada' o 'salida' si el trabajador lo ha elegido en la
+  // pregunta «¿Llegas o te vas?»; duda: lo que devolvió dudaFichaje al
+  // preguntar. Sin pregunta, lo que toca.
+  const registrarFichaje = async (firmaDataUrl, elegido = null, duda = null) => {
     if (fichando) return;
     if (navigator.onLine === false) {
       toast('Sin conexión a internet: activa el wifi o los datos y vuelve a intentarlo', 'error');
@@ -463,7 +578,11 @@ export default function MonitorView() {
     // try/finally: pase lo que pase el botón vuelve a estar usable (sin esto
     // un error inesperado dejaba el panel clavado en «Fichando…» para siempre)
     try {
-      const tipo = trabajando ? 'salida' : 'entrada';
+      // Lo que tocaba según la pantalla al abrir la firma (ver basePanelRef)
+      const base = basePanelRef.current;
+      const tipoAuto = base ? base.tipo : (trabajando ? 'salida' : 'entrada');
+      const idEsperado = base ? base.ultId : (ultimoFichaje?.id ?? null);
+      const tipo = elegido === 'entrada' || elegido === 'salida' ? elegido : tipoAuto;
 
       // La ubicación NUNCA bloquea el fichaje: si no hay señal (interior sin
       // wifi, GPS frío al salir del turno…) se ficha igualmente sin 📍 y se
@@ -486,26 +605,56 @@ export default function MonitorView() {
       };
       let ultimoReal = null;
       try {
-        let { data, error } = await conTope((s) => consultaUlt('tipo', true, s), 10000);
+        let { data, error } = await conTope((s) => consultaUlt('id, tipo', true, s), 10000);
         // BD sin migrar (sin columna manual): todos los fichajes son reales
-        if (error && /manual/i.test(error.message || '')) ({ data, error } = await conTope((s) => consultaUlt('tipo', false, s), 10000));
+        if (error && /manual/i.test(error.message || '')) ({ data, error } = await conTope((s) => consultaUlt('id, tipo', false, s), 10000));
         if (error) throw error;
         ultimoReal = (data || [])[0] || null;
       } catch {
         toast('No hay conexión estable con el servidor (¿poca cobertura de datos?). Vuelve a intentarlo en unos segundos', 'error');
         return;
       }
+      // Se compara con lo que la PANTALLA tenía (no con lo elegido en la
+      // pregunta): el último fichaje firmado tiene que ser el MISMO. Si no, la
+      // pregunta se hizo con datos viejos y no vale.
       const tipoFresco = ultimoReal?.tipo === 'entrada' ? 'salida' : 'entrada';
-      if (tipoFresco !== tipo) {
+      if (tipoFresco !== tipoAuto || (ultimoReal?.id ?? null) !== idEsperado) {
         // La pantalla iba atrasada (p. ej. el fichaje anterior SÍ llegó
         // aunque su respuesta se perdiera): actualizar y NO duplicar.
-        toast(tipo === 'entrada'
-          ? 'Ya tenías la entrada fichada (la lista no estaba al día). Se ha actualizado: revisa tus fichajes'
-          : 'Tu turno ya estaba cerrado (la lista no estaba al día). Se ha actualizado: revisa tus fichajes', 'error');
+        toast(tipoFresco === tipoAuto
+          ? 'Tu último fichaje ya estaba guardado (la lista no estaba al día). Se ha actualizado: revisa tus fichajes'
+          : tipoAuto === 'entrada'
+            ? 'Ya tenías la entrada fichada (la lista no estaba al día). Se ha actualizado: revisa tus fichajes'
+            : 'Tu turno ya estaba cerrado (la lista no estaba al día). Se ha actualizado: revisa tus fichajes', 'error');
         loadFichajes();
         setFirmando(false);
         return;
       }
+
+      // Si dijo que se le olvidó una firma, queda escrito en el propio fichaje
+      // (el panel lo enseña y, si es una salida, no la empareja con ninguna
+      // entrada anterior: saldrían jornadas de días). Al club le tocará
+      // apuntar la firma que falta.
+      const abierta = tipoAuto === 'salida' ? (fichajesReales.find(f => f.id === idEsperado) || ultimoFichaje) : null;
+      const deLaAbierta = abierta ? cuandoFue(abierta.fichado_at, Date.now(), 'de') : '';
+      let notaOlvido = null;
+      let aviso = '';
+      if (tipo === 'entrada' && tipoAuto === 'salida') {
+        notaOlvido = `[olvido] Dijo que acababa de llegar: falta la salida de su entrada ${deLaAbierta}`;
+        aviso = ` Falta la salida de tu entrada ${deLaAbierta}: díselo al club para que la apunte.`;
+      } else if (tipo === 'salida' && tipoAuto === 'entrada') {
+        notaOlvido = '[olvido] Dijo que se iba sin haber fichado la entrada';
+        aviso = ' Falta tu entrada: díselo al club para que la apunte.';
+      } else if (tipo === 'salida' && duda?.deOtroDia) {
+        // «Me voy» con una entrada de otra jornada abierta: casi siempre son
+        // dos olvidos; esa entrada no debe contar como una jornada de toda la noche
+        notaOlvido = `[olvido] Dijo que se iba con su entrada ${deLaAbierta} aún abierta`;
+        aviso = ` Tu entrada ${deLaAbierta} seguía abierta: díselo al club para que apunte bien tus horas.`;
+      }
+      const notaGps = pos
+        ? ((pos.precision_m ?? 0) > PRECISION_BUENA_M ? `[diag] ubicacion aproximada ±${Math.round(pos.precision_m)} m` : null)
+        : motivoSinUbicacion();
+      const nota = [notaOlvido, notaGps].filter(Boolean).join(' | ');
 
       let insErr = null;
       try {
@@ -516,7 +665,7 @@ export default function MonitorView() {
           lat: pos?.lat ?? null,
           lng: pos?.lng ?? null,
           precision_m: pos?.precision_m ?? null,
-          ...(pos ? ((pos.precision_m ?? 0) > PRECISION_BUENA_M ? { nota: `[diag] ubicacion aproximada ±${Math.round(pos.precision_m)} m` } : {}) : { nota: motivoSinUbicacion() }),
+          ...(nota ? { nota } : {}),
         }).abortSignal(s), 20000);
         insErr = error;
       } catch (e) {
@@ -533,6 +682,9 @@ export default function MonitorView() {
           setFirmando(false);
         } else {
           toast('No se pudo fichar: ' + (insErr.message || insErr), 'error');
+          // Puede que sí llegara (respuesta perdida): la pregunta se descarta
+          // y al volver a confirmar se calcula otra vez con la lista recargada
+          setErroresFichaje(n => n + 1);
         }
         loadFichajes();
       } else {
@@ -541,10 +693,12 @@ export default function MonitorView() {
         const sinGps = pos
           ? (malaPrecision ? ` (ubicación aproximada, ±${Math.round(pos.precision_m)} m: activa la ubicación precisa en los permisos)` : '')
           : (bloqueado ? ' (sin ubicación: el permiso está bloqueado)' : ' (sin ubicación: no había señal GPS)');
+        const bien = pos && !malaPrecision && !aviso;
         toast(
-          tipo === 'entrada' ? `🟢 Entrada fichada${sinGps}. ¡Buen turno!` : `🔴 Salida fichada${sinGps}. ¡Hasta la próxima!`,
-          pos && !malaPrecision ? 'success' : 'warning',
-          pos && !malaPrecision ? undefined : 8000,
+          aviso ? `${tipo === 'entrada' ? '🟢 Entrada fichada' : '🔴 Salida fichada'}${sinGps}.${aviso}`
+            : tipo === 'entrada' ? `🟢 Entrada fichada${sinGps}. ¡Buen turno!` : `🔴 Salida fichada${sinGps}. ¡Hasta la próxima!`,
+          bien ? 'success' : 'warning',
+          bien ? undefined : (aviso ? 10000 : 8000),
         );
         setFirmando(false);
         loadFichajes();
@@ -559,6 +713,7 @@ export default function MonitorView() {
   // lo planificado (tabla clases_monitor; el horario sigue siendo solo
   // lectura para él).
   const [clasesConf, setClasesConf] = useState({}); // "courtId|time" -> { personas, precio, pagos }
+  const [clasesConfReady, setClasesConfReady] = useState(false); // datos de cobro cargados para el día visible
   const [confGuardando, setConfGuardando] = useState(null);
   const [precioEdits, setPrecioEdits] = useState({}); // "courtId|time" -> texto en edición
 
@@ -574,51 +729,126 @@ export default function MonitorView() {
   useEffect(() => { dateRef.current = date; }, [date]);
 
   const loadClasesConf = useCallback(async (d) => {
-    if (!user?.id) return;
-    const { data } = await supabase
-      .from('clases_monitor')
-      .select('*')
-      .eq('user_id', user.id)
-      .eq('date', d);
-    if (dateRef.current !== d) return; // respuesta de un día que ya no se ve
-    const m = {};
-    (data || []).forEach(c => {
-      m[`${c.court_id}|${c.time_slot}`] = {
-        personas: c.personas,
-        precio: c.precio != null ? Number(c.precio) : null,
-        pagos: Array.isArray(c.pagos) ? c.pagos : [],
-      };
-    });
-    setClasesConf(m);
+    setClasesConfReady(false);
+    if (!user?.id) { setClasesConfReady(true); return; }
+    const m = await leerClasesDia(user.id, d);
+    if (dateRef.current !== d) return; // respuesta de un día que ya no se ve (otra carga en curso marcará listo)
+    setClasesConf(m || {});
     setPrecioEdits({});
+    setClasesConfReady(true); // ya podemos pintar los entrenos con su color de cobro
   }, [user?.id]);
   useEffect(() => { loadClasesConf(date); }, [date, loadClasesConf]);
 
+  // ── Refresco AUTOMÁTICO: los pagos son MUTUOS con el admin (lo que él
+  // marque en su Horario —pagos de alumnos, de jugadores y cobros en club—
+  // sale aquí con los mismos botones, y al revés). Mientras la agenda está
+  // visible se releen solas las reservas y las clases del día cada
+  // REFRESCO_AUTO_MS, y en el momento al volver a la app. Sin "Cargando" y
+  // sin tocar un precio a medio escribir. Cada guardado pasa por
+  // conGuardado: una lectura pedida antes o durante un guardado no se aplica
+  // (desharía en pantalla lo que se acaba de marcar).
+  const [guardia] = useState(crearGuardiaRefresco);
+  const conGuardado = (fn) => conGuardia(guardia, fn);
+  const refrescoSeqRef = useRef(0);
+  useEffect(() => {
+    if (!user?.id) return undefined;
+    const refrescar = async () => {
+      if (document.visibilityState !== 'visible') return;
+      const foto = guardia.pedir();
+      if (foto == null) return; // guardando: ya tocará en la siguiente vuelta
+      const seq = ++refrescoSeqRef.current;
+      const [agenda, clases] = await Promise.all([leerAgendaDia(date), leerClasesDia(user.id, date)]);
+      if (seq !== refrescoSeqRef.current || dateRef.current !== date || !guardia.vale(foto)) return;
+      if (agenda.completa) { setCourts(agenda.lista); guardarEntrenosDia(date, agenda.lista); }
+      if (clases) setClasesConf(clases);
+    };
+    const id = setInterval(refrescar, REFRESCO_AUTO_MS);
+    document.addEventListener('visibilitychange', refrescar);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', refrescar);
+    };
+  }, [date, user?.id, guardia]);
+
+  // BD sin la migración clases_monitor_pagos (sin columnas precio/pagos)
+  const faltanColumnasPagos = (error) => /precio|pagos/i.test(error?.message || '');
+
+  // La clase tal cual está AHORA en la base de datos: { fila } (fila = null si
+  // no está confirmada) o { error } si no se pudo leer. El admin también marca
+  // pagos de alumnos desde su Horario: partir de la copia de pantalla (que
+  // puede ir atrasada) le borraría lo que haya marcado.
+  const leerClaseActual = async (e) => {
+    const { data, error } = await supabase.from('clases_monitor').select('personas, precio, pagos, updated_at')
+      .eq('user_id', user.id).eq('date', date).eq('time_slot', e.time).eq('court_id', e.courtId)
+      .maybeSingle();
+    if (error) return { error };
+    if (!data) return { fila: null };
+    return {
+      fila: {
+        personas: data.personas,
+        precio: data.precio != null ? Number(data.precio) : null,
+        pagos: Array.isArray(data.pagos) ? data.pagos : [],
+        updatedAt: data.updated_at ?? null,
+      },
+    };
+  };
+
   // Guarda la clase FUSIONANDO lo que ya hay (personas, precio y pagos van
-  // juntos en la misma fila; cada botón solo cambia su parte)
+  // juntos en la misma fila; cada botón solo cambia su parte). Lo que hay se
+  // relee de la BD justo antes; patch.pagoAlumno = { idx, metodo } cambia SOLO
+  // ese alumno. Si la fila ya existe, solo se guarda si nadie la ha tocado
+  // desde esa lectura (mismo updated_at); si el admin marcó algo entre medias,
+  // se relee y se vuelve a intentar, así su pago no se pierde.
   const upsertClase = async (e, patch, okMsg) => {
     const key = `${e.courtId}|${e.time}`;
-    const cur = clasesConf[key] || {};
-    const personas = patch.personas ?? cur.personas ?? GRUPO_PERSONAS[e.grupo] ?? 1;
-    let pagos = [...(patch.pagos ?? cur.pagos ?? [])].slice(0, personas);
-    while (pagos.length < personas) pagos.push(null);
-    const precio = patch.precio !== undefined ? patch.precio : (cur.precio ?? null);
     setConfGuardando(key);
-    let { error } = await supabase.from('clases_monitor').upsert(
-      { user_id: user.id, date, time_slot: e.time, court_id: e.courtId, personas, precio, pagos, updated_at: new Date().toISOString() },
-      { onConflict: 'user_id,date,time_slot,court_id' }
-    );
-    // BD sin migrar (sin columnas precio/pagos): guardar al menos las personas
-    if (error && /precio|pagos/i.test(error.message || '')) {
-      toast('Falta aplicar la migración clases_monitor_pagos en Supabase (precio y pagos aún no se guardan)', 'error');
-      ({ error } = await supabase.from('clases_monitor').upsert(
-        { user_id: user.id, date, time_slot: e.time, court_id: e.courtId, personas, updated_at: new Date().toISOString() },
-        { onConflict: 'user_id,date,time_slot,court_id' }
-      ));
+    let res;
+    try {
+      res = await conGuardado(async () => {
+        for (let intento = 0; intento < 3; intento++) {
+          const leida = await leerClaseActual(e);
+          // Sin saber cómo está la clase NO se guarda (nunca desde la copia de pantalla)
+          if (leida.error && !faltanColumnasPagos(leida.error)) {
+            return { error: { message: 'no se pudo comprobar cómo está la clase (¿sin conexión?). Inténtalo de nuevo' } };
+          }
+          const actual = leida.fila; // null = sin confirmar (clase nueva); undefined = BD sin migrar
+          const cur = actual || clasesConf[key] || {};
+          const personas = patch.personas ?? cur.personas ?? GRUPO_PERSONAS[e.grupo] ?? 1;
+          const pa = patch.pagoAlumno;
+          const pagos = pagosConAlumno(cur.pagos, personas, pa ? pa.idx : -1, pa ? pa.metodo : null);
+          const precio = patch.precio !== undefined ? patch.precio : (cur.precio ?? null);
+          const cambios = { personas, precio, pagos, updated_at: new Date().toISOString() };
+          let error;
+          if (actual) {
+            let q = supabase.from('clases_monitor').update(cambios)
+              .eq('user_id', user.id).eq('date', date).eq('time_slot', e.time).eq('court_id', e.courtId);
+            q = actual.updatedAt == null ? q.is('updated_at', null) : q.eq('updated_at', actual.updatedAt);
+            const r = await q.select('id');
+            if (!r.error && !r.data?.length) continue; // cambió entre medias: releer y reintentar
+            error = r.error;
+          } else {
+            ({ error } = await supabase.from('clases_monitor').upsert(
+              { user_id: user.id, date, time_slot: e.time, court_id: e.courtId, ...cambios },
+              { onConflict: 'user_id,date,time_slot,court_id' }
+            ));
+          }
+          // BD sin migrar (sin columnas precio/pagos): guardar al menos las personas
+          if (error && faltanColumnasPagos(error)) {
+            toast('Falta aplicar la migración clases_monitor_pagos en Supabase (precio y pagos aún no se guardan)', 'error');
+            ({ error } = await supabase.from('clases_monitor').upsert(
+              { user_id: user.id, date, time_slot: e.time, court_id: e.courtId, personas, updated_at: new Date().toISOString() },
+              { onConflict: 'user_id,date,time_slot,court_id' }
+            ));
+          }
+          return { error, conf: { personas, precio, pagos } };
+        }
+        return { error: { message: 'la clase ha cambiado mientras se guardaba. Inténtalo de nuevo' } };
+      });
+    } finally {
+      setConfGuardando(null);
     }
-    setConfGuardando(null);
-    if (error) { toast('No se pudo guardar: ' + error.message, 'error'); return false; }
-    setClasesConf(prev => ({ ...prev, [key]: { personas, precio, pagos } }));
+    if (res.error) { toast('No se pudo guardar: ' + res.error.message, 'error'); return false; }
+    if (dateRef.current === date) setClasesConf(prev => ({ ...prev, [key]: res.conf }));
     if (okMsg) toast(okMsg, 'success');
     return true;
   };
@@ -642,7 +872,16 @@ export default function MonitorView() {
     const key = `${e.courtId}|${e.time}`;
     const cur = clasesConf[key];
     if (!cur) return false;
-    if ((cur.pagos || []).some(Boolean)) {
+    // Los pagos, como estén AHORA en la BD (el admin ha podido apuntar alguno
+    // que aquí aún no se ve): si hay alguno, se avisa antes de borrarlos. Si
+    // no se puede leer, no se borra a ciegas.
+    const leida = await leerClaseActual(e);
+    if (leida.error && !faltanColumnasPagos(leida.error)) {
+      toast('No se pudo comprobar los pagos de la clase (¿sin conexión?). Inténtalo de nuevo', 'error');
+      return false;
+    }
+    const pagosBd = leida.fila?.pagos ?? [];
+    if (pagosBd.some(Boolean)) {
       const ok = await confirmDialog(
         'Esta clase tiene pagos apuntados. ¿Quitar la confirmación? La clase dejará de contar y se borrarán sus pagos.',
         { title: 'Quitar confirmación', okText: 'Quitar' }
@@ -651,9 +890,9 @@ export default function MonitorView() {
     }
     setConfGuardando(key);
     // .select() confirma que de verdad se borró (RLS filtra en silencio)
-    const { data, error } = await supabase.from('clases_monitor').delete()
+    const { data, error } = await conGuardado(() => supabase.from('clases_monitor').delete()
       .eq('user_id', user.id).eq('date', date).eq('time_slot', e.time).eq('court_id', e.courtId)
-      .select('id');
+      .select('id'));
     setConfGuardando(null);
     if (error || !data?.length) {
       toast(error
@@ -698,17 +937,40 @@ export default function MonitorView() {
   };
 
   // Cómo pagó el alumno idx: volver a pulsar el mismo botón = desmarcar.
-  // Solo en clases confirmadas (ver guardarPrecio).
+  // Solo en clases confirmadas (ver guardarPrecio). Lo que se ve decide si es
+  // marcar o desmarcar; se guarda SOLO ese alumno, en el servidor y con la
+  // fila bloqueada (RPC monitor_marcar_pago_alumno), así que lo que marque el
+  // admin a la vez no se pierde. Un precio a medio escribir va aparte.
   const marcarPago = async (e, idx, metodo) => {
     const key = `${e.courtId}|${e.time}`;
     const cur = clasesConf[key];
     if (cur?.personas == null) { toast('Confirma primero cuántas personas tuvo la clase (botones 1-4)', 'error'); return; }
-    const pagos = [...(cur.pagos || [])].slice(0, cur.personas);
-    while (pagos.length < cur.personas) pagos.push(null);
-    pagos[idx] = pagos[idx] === metodo ? null : metodo;
+    const nuevo = metodoTrasPulsar((cur.pagos || [])[idx], metodo);
     const extra = precioPendiente(key);
-    const ok = await upsertClase(e, { pagos, ...extra });
-    if (ok && extra.precio !== undefined) limpiarEdicionPrecio(key);
+    setConfGuardando(key);
+    let r;
+    try {
+      r = await conGuardado(() => supabase.rpc('monitor_marcar_pago_alumno', {
+        p_date: date, p_time_slot: e.time, p_court_id: e.courtId, p_idx: idx, p_metodo: nuevo,
+      }));
+    } finally {
+      setConfGuardando(null);
+    }
+    // Servidor sin la migración admin_marca_pagos_entreno: como antes (releer
+    // y guardar la fila solo si nadie la ha tocado entre medias)
+    if (faltaFuncionRpc(r.error)) {
+      const ok = await upsertClase(e, { pagoAlumno: { idx, metodo: nuevo }, ...extra });
+      if (ok && extra.precio !== undefined) limpiarEdicionPrecio(key);
+      return ok;
+    }
+    if (r.error) { toast('No se pudo guardar: ' + r.error.message, 'error'); return false; }
+    const pagos = Array.isArray(r.data) ? r.data : [];
+    if (dateRef.current === date) {
+      setClasesConf(prev => (prev[key] ? { ...prev, [key]: { ...prev[key], pagos } } : prev));
+    }
+    if (extra.precio === undefined) return true;
+    const ok = await upsertClase(e, { precio: extra.precio });
+    if (ok) limpiarEdicionPrecio(key);
     return ok;
   };
 
@@ -724,10 +986,10 @@ export default function MonitorView() {
       if (!ok) return;
     }
     setCobroGuardando(s.bookingId);
-    const { error } = await supabase.rpc('monitor_confirmar_cobro', {
+    const { error } = await conGuardado(() => supabase.rpc('monitor_confirmar_cobro', {
       p_booking_id: s.bookingId,
       p_confirmado: !s.cobro,
-    });
+    }));
     setCobroGuardando(null);
     if (error) {
       toast(/monitor_confirmar_cobro/i.test(error.message || '')
@@ -737,7 +999,9 @@ export default function MonitorView() {
     }
     setCourts(prev => prev.map(c => c.id !== courtId ? c : {
       ...c,
-      slots: c.slots.map(x => x.bookingId === s.bookingId ? { ...x, cobro: !s.cobro } : x),
+      slots: c.slots.map(x => x.bookingId === s.bookingId
+        ? { ...x, cobro: !s.cobro, pagada: reservaPagada({ metodo: x.metodo, cobroConfirmado: !s.cobro, esHold: x.esHold, paymentType: x.paymentType, splitPaid: x.splitPaid }) }
+        : x),
     }));
     toast(!s.cobro ? '✅ Cobro en club confirmado (ya consta en Finanzas)' : 'Cobro marcado como pendiente', 'success');
   };
@@ -752,11 +1016,11 @@ export default function MonitorView() {
     const actual = (Array.isArray(s.pagos) ? s.pagos : [])[idx] || null;
     const nuevo = actual === metodo ? null : metodo; // repetir el mismo = desmarcar
     setPagoJugadorGuardando(`${s.bookingId}|${idx}`);
-    const { data, error } = await supabase.rpc('monitor_marcar_pago_jugador', {
+    const { data, error } = await conGuardado(() => supabase.rpc('monitor_marcar_pago_jugador', {
       p_booking_id: s.bookingId,
       p_idx: idx,
       p_metodo: nuevo,
-    });
+    }));
     setPagoJugadorGuardando(null);
     if (error) {
       toast(/monitor_marcar_pago_jugador/i.test(error.message || '')
@@ -771,7 +1035,9 @@ export default function MonitorView() {
     const cobroNuevo = despues >= 4 ? true : (antes >= 4 && despues < 4 ? false : s.cobro);
     setCourts(prev => prev.map(c => c.id !== courtId ? c : {
       ...c,
-      slots: c.slots.map(x => x.bookingId === s.bookingId ? { ...x, pagos: data, cobro: cobroNuevo } : x),
+      slots: c.slots.map(x => x.bookingId === s.bookingId
+        ? { ...x, pagos: data, cobro: cobroNuevo, pagada: reservaPagada({ metodo: x.metodo, cobroConfirmado: cobroNuevo, esHold: x.esHold, paymentType: x.paymentType, splitPaid: x.splitPaid }) }
+        : x),
     }));
     if (despues >= 4 && antes < 4) toast('✅ Los 4 pagos marcados: la reserva queda cobrada (ya consta en Finanzas)', 'success');
     else if (antes >= 4 && despues < 4) toast('Reserva de vuelta a pendiente de cobro', 'info');
@@ -836,14 +1102,14 @@ export default function MonitorView() {
         .gte('fichado_at', new Date(yy, mm, 1).toISOString()).lt('fichado_at', new Date(yy, mm + 1, 1).toISOString())
         .order('fichado_at', { ascending: true });
       let [fRes, eRes] = await Promise.all([
-        consultaMes('tipo, fichado_at, manual'),
+        consultaMes('tipo, fichado_at, manual, nota'),
         supabase.from('blocked_slots').select('date, time_slot').eq('tipo', 'entreno')
           .gte('date', primer).lte('date', ultimo),
       ]);
-      // BD sin migrar (sin turnos manuales): cargar sin esa columna. Solo si
+      // BD sin migrar (sin turnos manuales): cargar sin esas columnas. Solo si
       // el error es por la columna (un fallo de red mezclaría los turnos
       // manuales con los fichajes reales al emparejar).
-      if (fRes.error && /manual/i.test(fRes.error.message || '')) fRes = await consultaMes('tipo, fichado_at');
+      if (fRes.error && /manual|nota/i.test(fRes.error.message || '')) fRes = await consultaMes('tipo, fichado_at');
       if (fRes.error) { toast('No se pudieron cargar tus fichajes, inténtalo de nuevo', 'error'); return; }
 
       // Entrenos por día (unión de intervalos: para separar horas de clase)
@@ -863,6 +1129,9 @@ export default function MonitorView() {
         rows.forEach(f => {
           if (f.tipo === 'entrada') { abierto = f; return; }
           if (!abierto) return;
+          // Salida de «se me olvidó fichar»: no cierra la entrada de antes
+          // (como en el panel del admin; ver esSalidaOlvido)
+          if (esSalidaOlvido(f)) { abierto = null; return; }
           const ini = new Date(abierto.fichado_at).getTime();
           const fin = new Date(f.fichado_at).getTime();
           const fecha = toYMD(new Date(abierto.fichado_at));
@@ -956,7 +1225,7 @@ export default function MonitorView() {
       doc.setFont(undefined, 'normal'); doc.setFontSize(7.5); doc.setTextColor(148, 163, 184);
       doc.text('Horas según fichajes firmados, con hora de servidor y ubicación GPS.', 14, 285);
       doc.text(`Generado el ${new Date().toLocaleDateString('es-ES')} · Padel Medina`, 14, 290);
-      doc.save(`mis-horas-${MESES_M[mm].toLowerCase()}-${yy}.pdf`);
+      descargarBlob(doc.output('blob'), `mis-horas-${MESES_M[mm].toLowerCase()}-${yy}.pdf`);
       toast('Informe descargado 📄', 'success');
     } catch (e) {
       console.error(e);
@@ -977,6 +1246,20 @@ export default function MonitorView() {
       return hm >= toM(a) && hm < toM(b);
     });
   })();
+
+  // Al confirmar la firma: ¿es un caso dudoso en el que hay que preguntar
+  // «¿Llegas o te vas?»? Las clases son las de la JORNADA (de madrugada, las
+  // de ayer), leídas para ESA fecha; si aún no se tienen, no se pregunta por
+  // clases (no se adivina).
+  const calcularDuda = () => {
+    const ahora = Date.now();
+    const jornada = jornadaDe(ahora);
+    const clases = (entrenosDiaRef.current[jornada] || []).map(t => {
+      const [a, b] = t.split(' - ');
+      return { ini: new Date(`${jornada}T${a}:00`).getTime(), fin: new Date(`${jornada}T${b}:00`).getTime() };
+    }).filter(c => Number.isFinite(c.ini) && Number.isFinite(c.fin));
+    return dudaFichaje({ reales: fichajesReales, clases, ahora });
+  };
 
   // Cambio de día a MEDIANOCHE: si lolo estaba mirando "hoy", saltar al día nuevo.
   useEffect(() => {
@@ -1041,7 +1324,7 @@ export default function MonitorView() {
       `}</style>
 
       {/* Cabecera */}
-      <header style={{ background: '#fff', borderBottom: '1px solid #E8EDF3', padding: '0.8rem 1rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', position: 'sticky', top: 0, zIndex: 10 }}>
+      <header style={{ background: '#fff', borderBottom: '1px solid #E8EDF3', padding: 'calc(0.8rem + var(--sa-top)) 1rem 0.8rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', position: 'sticky', top: 0, zIndex: 10 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
           <img src="/logo.png" alt="Padel Medina" style={{ height: 30 }} />
           <span style={{ fontWeight: 800, color: '#1B3A6E', fontSize: '1.02rem' }}>Agenda</span>
@@ -1062,7 +1345,7 @@ export default function MonitorView() {
             <div>
               <div style={{ fontWeight: 800, color: '#0F172A', fontSize: '0.9rem' }}>🕐 Control horario</div>
               <div style={{ fontSize: '0.78rem', color: trabajando ? '#15803D' : '#64748B', fontWeight: 700, marginTop: 2 }}>
-                {trabajando ? `Trabajando desde las ${horaDe(ultimoFichaje.fichado_at)}` : 'Turno sin iniciar'}
+                {trabajando ? `Trabajando ${cuandoFue(ultimoFichaje.fichado_at, Date.now(), 'desde')}` : 'Turno sin iniciar'}
                 {enClaseAhora && <span style={{ color: '#7E22CE' }}> · 🎾 ahora en clase</span>}
               </div>
               {!hayGpsNativo() && gpsPermiso && gpsPermiso !== 'granted' && (
@@ -1099,11 +1382,12 @@ export default function MonitorView() {
               {trabajando ? '🔴 Firmar salida' : '🟢 Firmar entrada'}
             </button>
           </div>
-          {fichajes.length > 0 && (
+          {fichajesLista.length > 0 && (
             <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', marginTop: '0.65rem' }}>
-              {fichajes.map(f => {
+              {fichajesLista.map(f => {
                 const st = { fontSize: '0.7rem', fontWeight: 800, color: f.tipo === 'entrada' ? '#15803D' : '#B91C1C', background: f.tipo === 'entrada' ? '#F0FDF4' : '#FEF2F2', border: `1px solid ${f.tipo === 'entrada' ? '#BBF7D0' : '#FECACA'}`, borderRadius: 999, padding: '0.22rem 0.6rem' };
-                const texto = `${f.tipo === 'entrada' ? '🟢 Entrada' : '🔴 Salida'} ${horaDe(f.fichado_at)}${f.hora_original ? ' ✏️' : ''}`;
+                const deAyer = toYMD(new Date(f.fichado_at)) !== toYMD(new Date()) ? 'ayer ' : '';
+                const texto = `${f.tipo === 'entrada' ? '🟢 Entrada' : '🔴 Salida'} ${deAyer}${horaDe(f.fichado_at)}${f.hora_original ? ' ✏️' : ''}`;
                 const titulo = f.hora_original ? `Hora corregida por el club (la original era ${horaDe(f.hora_original)})` : undefined;
                 // Con ubicación: el chip abre el punto exacto en Google Maps
                 return f.lat != null ? (
@@ -1273,7 +1557,7 @@ export default function MonitorView() {
           ))}
         </div>
 
-        {loading ? (
+        {(loading || !clasesConfReady) ? (
           <p style={{ textAlign: 'center', color: '#94A3B8', padding: '2rem 0' }}>Cargando…</p>
         ) : totalOcupadas === 0 ? (
           <div style={{ textAlign: 'center', color: '#64748B', background: '#fff', border: '1px dashed #CBD5E1', borderRadius: '1rem', padding: '2.5rem 1rem' }}>
@@ -1298,13 +1582,27 @@ export default function MonitorView() {
                   </div>
                 ) : (
                   c.slots.map((s, i) => {
-                    const m = (s.tipo === 'reserva' && (s.metodo === 'tarjeta' || s.metodo === 'bizum'))
-                      ? TIPO.reservaOnline
-                      : (TIPO[s.tipo] || TIPO.bloqueo);
+                    let m, tag;
+                    if (s.tipo === 'bloqueo') {
+                      m = TIPO.bloqueo;
+                      tag = `${m.emoji} ${m.label}`;
+                    } else if (s.tipo === 'entreno') {
+                      // Entreno: verde si lo ha cobrado entero el monitor, rojo si no
+                      const conf = clasesConf[`${c.id}|${s.time}`];
+                      const pagado = entrenoPagado(conf);
+                      m = pagado ? TIPO.pagado : TIPO.impago;
+                      tag = conf?.personas != null
+                        ? `🏋️ ${pagado ? 'Pagado' : 'Sin pagar'} ${pagadosDeEntreno(conf)}/${conf.personas}`
+                        : '🏋️ Sin pagar';
+                    } else {
+                      // Reserva: verde si está cobrada, rojo si falta por cobrar
+                      m = s.pagada ? TIPO.pagado : TIPO.impago;
+                      tag = s.pagada ? '✅ Pagado' : '❌ Sin pagar';
+                    }
                     return (
                       <div key={i} className="slot" style={{ background: m.bg, border: `1px solid ${m.border}`, borderLeft: `3px solid ${m.color}` }}>
                         <div className="slot-time">{s.time}</div>
-                        <div className="slot-tag" style={{ color: m.color }}>{m.emoji} {m.label}</div>
+                        <div className="slot-tag" style={{ color: m.color }}>{tag}</div>
                         {s.note && <div style={{ fontSize: '0.72rem', color: '#475569', marginTop: 2, fontWeight: 600 }}>{s.tipo === 'reserva' ? '👤 ' : ''}{s.note}</div>}
                         {s.tipo === 'reserva' && METODO[s.metodo] && (
                           <div style={{ fontSize: '0.68rem', color: '#64748B', marginTop: 2, fontWeight: 700 }}>{METODO[s.metodo]}</div>
@@ -1380,6 +1678,9 @@ export default function MonitorView() {
           saving={fichando}
           onCancel={() => setFirmando(false)}
           onConfirm={registrarFichaje}
+          calcularDuda={calcularDuda}
+          listo={fichajesListos}
+          errores={erroresFichaje}
         />
       )}
     </div>
@@ -1387,10 +1688,28 @@ export default function MonitorView() {
 }
 
 // ── Panel de firma: el trabajador dibuja su firma con el dedo/ratón ──────────
-function SignaturePad({ tipo, saving, onCancel, onConfirm }) {
+// listo: false mientras no han llegado los fichajes (sin ellos no se sabe si
+// hay que preguntar). errores: sube con cada error al guardar; la pregunta de
+// antes deja de valer y al confirmar otra vez se calcula de nuevo.
+function SignaturePad({ tipo, saving, onCancel, onConfirm, calcularDuda, listo = true, errores = 0 }) {
   const canvasRef = useRef(null);
   const drawing = useRef(false);
   const [hasInk, setHasInk] = useState(false);
+  // Caso dudoso al confirmar: { firma, duda, errores } (ver dudaFichaje). Solo
+  // vale mientras no haya habido otro error al guardar.
+  const [preguntaGuardada, setPregunta] = useState(null);
+  const pregunta = preguntaGuardada && preguntaGuardada.errores === errores ? preguntaGuardada : null;
+  // Las opciones no responden hasta un momento después de salir: el segundo
+  // toque de un doble toque en «Confirmar fichaje» caería justo encima de
+  // «Me voy» y contestaría la pregunta solo.
+  const [preguntaActiva, setPreguntaActiva] = useState(null);
+  const activa = Boolean(pregunta) && preguntaActiva === pregunta;
+  const [elegido, setElegido] = useState(null);
+  useEffect(() => {
+    if (!pregunta) return undefined;
+    const t = setTimeout(() => setPreguntaActiva(pregunta), 700);
+    return () => clearTimeout(t);
+  }, [pregunta]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -1441,6 +1760,7 @@ function SignaturePad({ tipo, saving, onCancel, onConfirm }) {
   };
 
   const confirm = () => {
+    if (!listo || saving) return;
     if (!hasInk) { toast('Dibuja tu firma antes de continuar', 'error'); return; }
     // Fondo blanco (el canvas es transparente) para que la firma se vea en el email/panel
     const canvas = canvasRef.current;
@@ -1450,35 +1770,72 @@ function SignaturePad({ tipo, saving, onCancel, onConfirm }) {
     octx.fillStyle = '#FFFFFF';
     octx.fillRect(0, 0, out.width, out.height);
     octx.drawImage(canvas, 0, 0);
-    onConfirm(out.toDataURL('image/png'));
+    const firma = out.toDataURL('image/png');
+    // Caso dudoso (antes se olvidó una firma, acaba de fichar…): en vez de
+    // adivinar si llega o se va, se le pregunta antes de guardar.
+    const duda = calcularDuda ? calcularDuda() : null;
+    if (duda) { setElegido(null); setPregunta({ firma, duda, errores }); return; }
+    onConfirm(firma);
+  };
+
+  const elegir = (t) => {
+    if (!activa || saving) return;
+    setElegido(t);
+    onConfirm(pregunta.firma, t, pregunta.duda);
   };
 
   const esEntrada = tipo === 'entrada';
+  const soloConfirmar = Boolean(pregunta?.duda.soloConfirmar);
+  const opciones = pregunta ? (soloConfirmar ? [tipo] : ['entrada', 'salida']) : [];
+  const textoOpcion = (t) => (soloConfirmar
+    ? (t === 'entrada' ? '🟢 Sí, fichar ENTRADA' : '🔴 Sí, fichar SALIDA')
+    : (t === 'entrada' ? '🟢 Acabo de llegar: fichar ENTRADA' : '🔴 Me voy: fichar SALIDA'));
   return (
     <div style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.6)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1rem' }}>
       <div style={{ background: 'white', borderRadius: '1.25rem', width: '100%', maxWidth: 440, padding: '1.4rem', boxShadow: '0 20px 60px rgba(0,0,0,0.3)' }}>
-        <h3 style={{ margin: '0 0 0.3rem', fontSize: '1.1rem', fontWeight: 800, color: esEntrada ? '#15803D' : '#B91C1C' }}>
-          {esEntrada ? '🟢 Firmar ENTRADA' : '🔴 Firmar SALIDA'}
+        <h3 style={{ margin: '0 0 0.3rem', fontSize: '1.1rem', fontWeight: 800, color: pregunta ? '#B45309' : esEntrada ? '#15803D' : '#B91C1C' }}>
+          {pregunta ? '⚠️ Revisa tu fichaje' : esEntrada ? '🟢 Firmar ENTRADA' : '🔴 Firmar SALIDA'}
         </h3>
-        <p style={{ margin: '0 0 0.9rem', fontSize: '0.82rem', color: '#64748B' }}>
-          Firma en el recuadro para confirmar tu {esEntrada ? 'entrada' : 'salida'}. Se registrará con la hora (y tu ubicación si hay señal).
-        </p>
+        {!pregunta && (
+          <p style={{ margin: '0 0 0.9rem', fontSize: '0.82rem', color: '#64748B' }}>
+            Firma en el recuadro para confirmar tu {esEntrada ? 'entrada' : 'salida'}. Se registrará con la hora (y tu ubicación si hay señal).
+          </p>
+        )}
         <canvas
           ref={canvasRef}
           onMouseDown={start} onMouseMove={move} onMouseUp={end} onMouseLeave={end}
           onTouchStart={start} onTouchMove={move} onTouchEnd={end}
-          style={{ width: '100%', height: 190, border: '2px dashed #CBD5E1', borderRadius: '0.75rem', background: '#F8FAFC', touchAction: 'none', display: 'block', cursor: 'crosshair' }}
+          style={{ width: '100%', height: 190, border: '2px dashed #CBD5E1', borderRadius: '0.75rem', background: '#F8FAFC', touchAction: 'none', display: 'block', cursor: 'crosshair', pointerEvents: pregunta ? 'none' : 'auto' }}
         />
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '0.5rem' }}>
-          <button onClick={clear} disabled={saving} style={{ background: 'none', border: 'none', color: '#64748B', fontWeight: 700, fontSize: '0.8rem', cursor: 'pointer', padding: '0.4rem' }}>↺ Borrar</button>
-          <span style={{ fontSize: '0.72rem', color: '#94A3B8' }}>Firma con el dedo o el ratón</span>
-        </div>
-        <div style={{ display: 'flex', gap: '0.6rem', marginTop: '0.9rem' }}>
-          <button onClick={onCancel} disabled={saving} style={{ flex: 1, padding: '0.8rem', borderRadius: '0.7rem', border: '1.5px solid #E2E8F0', background: 'white', color: '#475569', fontWeight: 700, fontSize: '0.9rem', cursor: 'pointer' }}>Cancelar</button>
-          <button onClick={confirm} disabled={saving} style={{ flex: 2, padding: '0.8rem', borderRadius: '0.7rem', border: 'none', background: esEntrada ? '#16A34A' : '#DC2626', color: 'white', fontWeight: 800, fontSize: '0.9rem', cursor: saving ? 'wait' : 'pointer', opacity: saving ? 0.7 : 1 }}>
-            {saving ? 'Fichando…' : 'Confirmar fichaje'}
-          </button>
-        </div>
+        {pregunta ? (
+          <div style={{ marginTop: '0.8rem', background: '#FFFBEB', border: '1.5px solid #FDE68A', borderRadius: '0.8rem', padding: '0.8rem 0.85rem' }}>
+            <p style={{ margin: '0 0 0.75rem', fontSize: '0.85rem', color: '#78350F', lineHeight: 1.45, fontWeight: 600 }}>
+              {pregunta.duda.motivo}{' '}
+              <strong>{soloConfirmar ? `¿Quieres fichar ahora la ${tipo.toUpperCase()}?` : '¿Llegas o te vas?'}</strong>
+            </p>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+              {opciones.map(t => (
+                <button key={t} onClick={() => elegir(t)} disabled={saving || !activa} style={{ padding: '0.8rem', borderRadius: '0.7rem', border: 'none', background: t === 'entrada' ? '#16A34A' : '#DC2626', color: 'white', fontWeight: 800, fontSize: '0.9rem', cursor: saving ? 'wait' : activa ? 'pointer' : 'default', opacity: saving || !activa ? 0.6 : 1, fontFamily: 'inherit', transition: 'opacity 0.2s' }}>
+                  {saving && elegido === t ? 'Fichando…' : textoOpcion(t)}
+                </button>
+              ))}
+              <button onClick={onCancel} disabled={saving} style={{ padding: '0.7rem', borderRadius: '0.7rem', border: '1.5px solid #E2E8F0', background: 'white', color: '#475569', fontWeight: 700, fontSize: '0.88rem', cursor: 'pointer', fontFamily: 'inherit' }}>Cancelar</button>
+            </div>
+          </div>
+        ) : (
+          <>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '0.5rem' }}>
+              <button onClick={clear} disabled={saving} style={{ background: 'none', border: 'none', color: '#64748B', fontWeight: 700, fontSize: '0.8rem', cursor: 'pointer', padding: '0.4rem' }}>↺ Borrar</button>
+              <span style={{ fontSize: '0.72rem', color: '#94A3B8' }}>Firma con el dedo o el ratón</span>
+            </div>
+            <div style={{ display: 'flex', gap: '0.6rem', marginTop: '0.9rem' }}>
+              <button onClick={onCancel} disabled={saving} style={{ flex: 1, padding: '0.8rem', borderRadius: '0.7rem', border: '1.5px solid #E2E8F0', background: 'white', color: '#475569', fontWeight: 700, fontSize: '0.9rem', cursor: 'pointer' }}>Cancelar</button>
+              <button onClick={confirm} disabled={saving || !listo} style={{ flex: 2, padding: '0.8rem', borderRadius: '0.7rem', border: 'none', background: esEntrada ? '#16A34A' : '#DC2626', color: 'white', fontWeight: 800, fontSize: '0.9rem', cursor: saving || !listo ? 'wait' : 'pointer', opacity: saving || !listo ? 0.7 : 1 }}>
+                {saving ? 'Fichando…' : !listo ? 'Cargando tus fichajes…' : 'Confirmar fichaje'}
+              </button>
+            </div>
+          </>
+        )}
       </div>
     </div>
   );
