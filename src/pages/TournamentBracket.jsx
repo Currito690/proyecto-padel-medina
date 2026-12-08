@@ -2,6 +2,8 @@ import { useState, useEffect } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { supabase } from '../services/supabase';
 import CuadroArbol from '../components/CuadroArbol';
+import AmericanoPublico from '../components/AmericanoPublico';
+import { americanoVigente, categoriasAmericano } from '../utils/americano';
 
 // getRoundName: si pasas el array de rondas, detectamos si hay ronda
 // previa (round 0 con isPrelim) y la llamamos "Ronda Previa" en vez de
@@ -208,7 +210,8 @@ export default function TournamentBracket() {
         }
         setTournament(data);
         const rounds = data.config?.rounds || {};
-        const cats = Object.keys(rounds);
+        // Americano: las pestañas son sus categorías con rondas (config.americano).
+        const cats = americanoVigente(data.config) ? categoriasAmericano(data.config) : Object.keys(rounds);
         if (cats.length > 0) setActiveTab(cats[0]);
       }
       setLoading(false);
@@ -268,11 +271,18 @@ export default function TournamentBracket() {
   const cfg = tournament.config || {};
   const rounds = cfg.rounds || {};
   const consRounds = cfg.consRounds || {};
-  const cats = Object.keys(rounds);
+  // AMERICANO (7/12/2026): no hay cuadro de parejas; cada categoría tiene sus
+  // rondas en config.americano y las pinta AmericanoPublico.
+  // También si un panel viejo le cambió el tipo de inscripción (americanoVigente).
+  const americano = americanoVigente(cfg);
+  const cats = americano ? categoriasAmericano(cfg) : Object.keys(rounds);
   const hasBracket = cats.length > 0;
+  // Con la recarga de cada minuto la pestaña elegida puede ya no estar en el
+  // americano: entonces, la primera.
+  const tabActiva = americano && !cats.includes(activeTab) ? cats[0] : activeTab;
 
   return (
-    <div style={{ minHeight: '100vh', backgroundColor: '#F8FAFC' }}>
+    <div style={{ minHeight: '100vh', backgroundColor: '#F8FAFC', paddingBottom: 'calc(2rem + var(--sa-bottom, 0px))' }}>
       <style>{`@keyframes spin { 100% { transform: rotate(360deg); } }`}</style>
 
       {/* Header */}
@@ -300,7 +310,7 @@ export default function TournamentBracket() {
             )}
             {hasBracket && (
               <span style={{ backgroundColor: 'rgba(255,255,255,0.15)', color: 'white', padding: '0.25rem 0.75rem', borderRadius: '2rem', fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em' }}>
-                Cuadro en vivo
+                {americano ? 'Americano en vivo' : 'Cuadro en vivo'}
               </span>
             )}
           </div>
@@ -345,13 +355,15 @@ export default function TournamentBracket() {
                       padding: '0.5rem 1.25rem',
                       borderRadius: '2rem',
                       border: '2px solid',
-                      borderColor: activeTab === cat ? '#1B3A6E' : '#E2E8F0',
-                      backgroundColor: activeTab === cat ? '#1B3A6E' : 'white',
-                      color: activeTab === cat ? 'white' : '#475569',
+                      borderColor: tabActiva === cat ? '#1B3A6E' : '#E2E8F0',
+                      backgroundColor: tabActiva === cat ? '#1B3A6E' : 'white',
+                      color: tabActiva === cat ? 'white' : '#475569',
                       fontWeight: 700,
                       fontSize: '0.9rem',
                       cursor: 'pointer',
                       transition: 'all 0.15s',
+                      // En el americano (sobre todo en el móvil), botón de 44 px.
+                      minHeight: americano ? '44px' : undefined,
                     }}
                   >
                     {cat}
@@ -360,7 +372,9 @@ export default function TournamentBracket() {
               </div>
             )}
 
-            {cats.map(cat => {
+            {americano ? (
+              <AmericanoPublico config={cfg} cat={tabActiva} torneoId={id} />
+            ) : cats.map(cat => {
               if (cats.length > 1 && activeTab !== cat) return null;
               const catRounds = rounds[cat] || [];
               const catCons = consRounds[cat] || [];

@@ -145,7 +145,7 @@ class Consulta {
     return this;
   }
   insert(filas) { this.op = 'insert'; this.carga = Array.isArray(filas) ? filas : [filas]; return this; }
-  upsert(filas) { this.op = 'upsert'; this.carga = Array.isArray(filas) ? filas : [filas]; return this; }
+  upsert(filas, opciones) { this.op = 'upsert'; this.carga = Array.isArray(filas) ? filas : [filas]; this.opciones = opciones || {}; return this; }
   update(obj) { this.op = 'update'; this.carga = obj; return this; }
   delete() { this.op = 'delete'; return this; }
   eq(c, v) { this.filtros.push((r) => r[c] === v); return this; }
@@ -200,7 +200,22 @@ class Consulta {
       return this._resultado(filas);
     }
     if (this.op === 'insert' || this.op === 'upsert') {
-      const nuevas = this.carga.map((f) => ({ id: uuid(), created_at: new Date().toISOString(), ...(PORDEFECTO[this.nombre] || {}), ...clon(f) }));
+      let nuevas = this.carga.map((f) => ({ id: uuid(), created_at: new Date().toISOString(), ...(PORDEFECTO[this.nombre] || {}), ...clon(f) }));
+      // blocked_slots tiene UNIQUE (court_id, date, time_slot). Con upsert(…,
+      // { ignoreDuplicates: true }) la base de datos hace ON CONFLICT DO
+      // NOTHING: se salta, sin error, las filas que ya están (o que ya van
+      // antes en el mismo lote) con esa clave.
+      if (this.op === 'upsert' && this.nombre === 'blocked_slots' && this.opciones?.ignoreDuplicates) {
+        const clave = (r) => `${r.court_id}|${r.date}|${r.time_slot}`;
+        const hay = new Set(t.map(clave));
+        const saltadas = [];
+        nuevas = nuevas.filter((n) => {
+          if (hay.has(clave(n))) { saltadas.push(clave(n)); return false; }
+          hay.add(clave(n));
+          return true;
+        });
+        if (saltadas.length) log.push({ op: 'upsert-ya-estaban', tabla: this.nombre, n: saltadas.length, claves: saltadas });
+      }
       if (this.nombre === 'tournament_registrations' || this.nombre === SUELTOS) {
         for (const n of nuevas) {
           const error = reglaInscripcion(n, this.nombre) || duplicada(this.nombre, t, n);
@@ -288,6 +303,10 @@ window.__sim = {
   sueltos: () => clon(tabla(SUELTOS)),
   inscripciones: () => clon(tabla('tournament_registrations')),
   torneos: () => clon(tabla('tournaments')),
+  // Bloqueos de pista: todos, o solo los de un tipo ('torneo', 'americano'…).
+  bloqueos: (tipo) => clon(tabla('blocked_slots').filter((b) => !tipo || b.tipo === tipo)),
+  // El americano guardado en el torneo (config.americano), o null.
+  americano: () => clon(tabla('tournaments')[0]?.config?.americano || null),
   fallos,
   // Otro dispositivo con el panel nuevo guarda un cambio (sube la revisión).
   escribirDesdeOtro: (id, cambiar) => {

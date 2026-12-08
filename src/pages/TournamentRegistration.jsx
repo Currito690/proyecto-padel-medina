@@ -6,7 +6,7 @@ import { toTitleCase } from '../utils/names';
 import { serverNowMs } from '../utils/serverTime';
 import { urlsVueltaRedsys, enviarARedsys } from '../utils/redsysPay';
 import { maxHorasNoPuede, textoPasaDelMaximo } from '../utils/limiteHoras';
-import { esInscripcionIndividual } from '../utils/mixing';
+import { esInscripcionIndividual, esAmericano } from '../utils/mixing';
 
 const HOURS = [
   '00:00','01:00','02:00','03:00','04:00','05:00','06:00','07:00','08:00','09:00','10:00','11:00',
@@ -354,15 +354,23 @@ export default function TournamentRegistration() {
   // (tournament_individual_registrations, migración 20261207100100) y la
   // cuota solo se paga en el club: el pago con tarjeta cobra la de una pareja.
   const individual = esInscripcionIndividual(tournament?.config);
+  // AMERICANO (7/12/2026): también individual, pero las parejas cambian en
+  // cada ronda (utils/americano.js). NO se pide la disponibilidad ni hay
+  // máximo de horas: las rondas van seguidas, a la hora y en las pistas que
+  // pone el club. Se envía unavailable_times vacío (la base de datos lo acepta).
+  const americano = esAmericano(tournament?.config);
 
   // MÁXIMO DE HORAS «NO PUEDE» (7/12/2026): el admin puede limitar cuántas
   // horas marca una pareja como «no podemos jugar». Si marca más, no puede
   // inscribirse en el torneo. Vacío o menor que 1 = sin límite. La base de
   // datos lo vuelve a comprobar (error PM422, ver utils/limiteHoras.js).
-  const maxNoPuede = maxHorasNoPuede(tournament?.config);
+  // En un americano no hay máximo (no se marcan horas).
+  const maxNoPuede = americano ? null : maxHorasNoPuede(tournament?.config);
   // Horas «no puede» que se guardarían de verdad: las celdas marcadas dentro
   // del horario de cada día, contadas igual que al montar unavailable_times.
-  const horasNoPuede = availChoice === 'some'
+  // En un americano, 0 aunque quede algo marcado de antes (si el club lo ha
+  // cambiado a americano con el formulario abierto): no se envía.
+  const horasNoPuede = !americano && availChoice === 'some'
     ? activeDays.reduce((n, day) => n + getHoursForDay(day).filter(h => gridBlockedSlots.has(`${day} ${h}`)).length, 0)
     : 0;
   const pasaDelMaximo = maxNoPuede != null && horasNoPuede > maxNoPuede;
@@ -432,17 +440,19 @@ export default function TournamentRegistration() {
     }
     // La disponibilidad es obligatoria: o «a cualquier hora» o la rejilla con
     // al menos una hora marcada. Si no, el programador trabaja a ciegas.
+    // Menos en un americano, que no la pide (ni se pinta la sección): ahí
+    // pasaDelMaximo siempre es false (sin horas ni máximo).
     const irADisponibilidad = () => {
       try { availSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch { /* sin scroll */ }
     };
-    if (!availChoice) {
+    if (!americano && !availChoice) {
       toast(individual
         ? 'Indica tu disponibilidad: «Puedo jugar a cualquier hora» o marca las horas en las que NO puedes.'
         : 'Indica vuestra disponibilidad: «Podemos jugar a cualquier hora» o marcad las horas en las que NO podéis.', 'error');
       irADisponibilidad();
       return releaseLock();
     }
-    if (availChoice === 'some' && gridBlockedSlots.size === 0) {
+    if (!americano && availChoice === 'some' && gridBlockedSlots.size === 0) {
       toast(individual
         ? 'Marca en la rejilla al menos una hora en la que NO puedes jugar, o elige «Puedo jugar a cualquier hora».'
         : 'Marcad en la rejilla al menos una hora en la que NO podéis jugar, o elegid «Podemos jugar a cualquier hora».', 'error');
@@ -490,17 +500,32 @@ export default function TournamentRegistration() {
         }
         // El club ha podido cambiar el tipo de inscripción (parejas ↔
         // individual) con el formulario abierto: se enseña el de ahora y se
-        // pide repasar, porque cambian los datos que hacen falta.
+        // pide repasar, porque cambian los datos que hacen falta. Se trae
+        // también mixingFormat, por si ahora es un americano.
+        const textoAhoraAmericano = 'El club ha cambiado este torneo a americano: te apuntas tú solo y en cada ronda juegas con un compañero distinto. Revisa el formulario y vuelve a enviarlo.';
         if (esInscripcionIndividual(cfg) !== individual) {
-          setTournament(t => (t ? { ...t, config: { ...t.config, registrationMode: cfg.registrationMode ?? null } } : t));
-          toast(esInscripcionIndividual(cfg)
-            ? 'El club ha cambiado este torneo a inscripción individual: cada jugador se apunta solo. Revisa el formulario y vuelve a enviarlo.'
-            : 'El club ha cambiado este torneo a inscripción por parejas. Revisa el formulario y vuelve a enviarlo.', 'info', 9000);
+          setTournament(t => (t ? { ...t, config: { ...t.config, registrationMode: cfg.registrationMode ?? null, mixingFormat: cfg.mixingFormat ?? null } } : t));
+          toast(esAmericano(cfg)
+            ? textoAhoraAmericano
+            : esInscripcionIndividual(cfg)
+              ? 'El club ha cambiado este torneo a inscripción individual: cada jugador se apunta solo. Revisa el formulario y vuelve a enviarlo.'
+              : 'El club ha cambiado este torneo a inscripción por parejas. Revisa el formulario y vuelve a enviarlo.', 'info', 9000);
+          return releaseLock();
+        }
+        // Lo mismo si, siendo individual, pasa a americano o deja de serlo:
+        // el americano no pide la disponibilidad y el otro sí (sin esto, se
+        // apuntaría «a cualquier hora» sin haberlo dicho).
+        if (esAmericano(cfg) !== americano) {
+          setTournament(t => (t ? { ...t, config: { ...t.config, mixingFormat: cfg.mixingFormat ?? null } } : t));
+          toast(esAmericano(cfg)
+            ? textoAhoraAmericano
+            : 'El club ha cambiado el formato de este torneo: ahora el club forma las parejas y hay que indicar tu disponibilidad. Revisa el formulario y vuelve a enviarlo.', 'info', 9000);
           return releaseLock();
         }
         // El admin ha podido poner o cambiar el máximo de horas «no puede»
         // con el formulario abierto: se enseña el de ahora y se mira con él.
-        const maxAhora = maxHorasNoPuede(cfg);
+        // En un americano no hay máximo (y aquí ya se sabe que sigue siéndolo).
+        const maxAhora = americano ? null : maxHorasNoPuede(cfg);
         if (maxAhora !== maxNoPuede) {
           setTournament(t => (t ? { ...t, config: { ...t.config, maxUnavailableHours: cfg.maxUnavailableHours ?? null } } : t));
         }
@@ -514,9 +539,11 @@ export default function TournamentRegistration() {
       console.warn('No se pudo re-comprobar el plazo antes de inscribir:', chkErr);
     }
 
-    // Convert grid to unavailable_times array («a cualquier hora» = sin bloqueos)
+    // Convert grid to unavailable_times array («a cualquier hora» = sin bloqueos).
+    // En un americano, siempre la lista vacía: no se pide la disponibilidad
+    // y no se manda nada de lo que pudiera quedar marcado de antes.
     const byDay = {};
-    (availChoice === 'all' ? [] : activeDays).forEach(day => {
+    (americano || availChoice === 'all' ? [] : activeDays).forEach(day => {
       const blocked = getHoursForDay(day).filter(h => gridBlockedSlots.has(`${day} ${h}`));
       if (blocked.length > 0) byDay[day] = blocked;
     });
@@ -809,12 +836,17 @@ export default function TournamentRegistration() {
             {paid
               ? <>El pago se ha realizado correctamente. La inscripción queda <strong>pendiente de confirmación</strong> por parte del club.</>
               : suelto
-                ? <>Ya estás apuntado. <strong>El club formará las parejas</strong> con los jugadores inscritos.</>
+                // En un americano no hay pareja fija: cada ronda, otro compañero.
+                ? (americano
+                  ? <>Ya estás apuntado. <strong>En cada ronda jugarás con un compañero distinto</strong> y contra rivales distintos.</>
+                  : <>Ya estás apuntado. <strong>El club formará las parejas</strong> con los jugadores inscritos.</>)
                 : <>Tu inscripción está <strong>pendiente de confirmación</strong> por parte del club.</>}
           </p>
           <p style={{ color: '#64748B', fontSize: '0.9rem', marginBottom: '2rem', lineHeight: '1.5' }}>
             {suelto
-              ? 'Cuando se publique el cuadro te avisaremos por correo y en él verás tu pareja y los horarios de tus partidos.'
+              ? (americano
+                ? 'Cuando se publique el cuadro te avisaremos por correo y en él verás con quién juegas cada ronda, contra quién y a qué hora.'
+                : 'Cuando se publique el cuadro te avisaremos por correo y en él verás tu pareja y los horarios de tus partidos.')
               : 'Recibiréis un correo cuando validemos que la pareja encaja en la categoría seleccionada.'}
           </p>
           <button onClick={hacerOtraInscripcion} style={{ width: '100%', padding: '0.875rem', backgroundColor: 'transparent', color: '#15803D', border: '1.5px solid #BBF7D0', borderRadius: '0.75rem', fontWeight: 700, cursor: 'pointer', fontSize: '1rem', marginBottom: '0.75rem' }}>
@@ -886,9 +918,15 @@ export default function TournamentRegistration() {
                 : 'Rellena los datos de tu pareja para apuntaros al torneo.'}
             </p>
           )}
-          {!deadlinePassed && individual && (
+          {!deadlinePassed && individual && !americano && (
             <p data-aviso-individual style={{ margin: '0.75rem auto 0', maxWidth: '30rem', color: '#1E3A8A', backgroundColor: '#EFF6FF', border: '1px solid #BFDBFE', borderRadius: '0.75rem', padding: '0.6rem 0.9rem', fontSize: '0.85rem', fontWeight: 600, lineHeight: 1.5 }}>
               🔀 Inscripción individual: te apuntas tú solo y el club forma las parejas con los jugadores inscritos.
+            </p>
+          )}
+          {/* En un americano el club no forma parejas fijas: cambian en cada ronda. */}
+          {!deadlinePassed && americano && (
+            <p data-aviso-americano style={{ margin: '0.75rem auto 0', maxWidth: '30rem', color: '#1E3A8A', backgroundColor: '#EFF6FF', border: '1px solid #BFDBFE', borderRadius: '0.75rem', padding: '0.6rem 0.9rem', fontSize: '0.85rem', fontWeight: 600, lineHeight: 1.5 }}>
+              🎾 Americano: te apuntas tú solo. En cada ronda juegas con un compañero distinto y contra rivales distintos. Cada juego que gana tu pareja suma para ti, y gana quien más juegos sume.
             </p>
           )}
         </div>
@@ -1038,7 +1076,9 @@ export default function TournamentRegistration() {
             )}
           </section>
 
-          {/* 3 — Horarios no disponibles */}
+          {/* 3 — Horarios no disponibles (en un americano no se piden: ni la
+              rejilla, ni las dos opciones, ni el máximo de horas) */}
+          {!americano && (
           <section ref={availSectionRef}>
             <h2 style={stepStyle}>
               <Num>3</Num> Disponibilidad
@@ -1195,6 +1235,7 @@ export default function TournamentRegistration() {
               </>
             )}
           </section>
+          )}
 
           <button
             type="submit"

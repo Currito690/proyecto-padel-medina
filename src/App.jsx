@@ -278,6 +278,11 @@ function App() {
           <Route path="/login" element={!user ? <Login /> : <Navigate to="/" replace />} />
           <Route path="/torneos/:id" element={<SafeTop><TournamentRegistration /></SafeTop>} />
           <Route path="/torneos/:id/cuadro" element={<SafeTop><TournamentBracket /></SafeTop>} />
+          {/* La misma página del cuadro para el enlace del correo del americano.
+              No empieza por /torneos para que la app de Android de las tiendas
+              (hasta la 1.1.7, que se queda los enlaces /torneos…) no lo abra
+              con una página que aún no sabe enseñar las rondas. */}
+          <Route path="/americano/:id" element={<SafeTop><TournamentBracket /></SafeTop>} />
           <Route path="/pago-compartido" element={<SafeTop><SharedPayment /></SafeTop>} />
           <Route path="/privacidad" element={<SafeTop><PrivacyPolicy /></SafeTop>} />
           <Route path="/aviso-legal" element={<SafeTop><LegalNotice /></SafeTop>} />

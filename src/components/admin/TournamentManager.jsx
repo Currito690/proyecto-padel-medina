@@ -15,7 +15,9 @@ import { dibujarCuadroPdf } from '../../utils/cuadroPdf';
 import { prepararCartel } from '../../utils/cartel';
 import { registrarTrabajoPendiente } from '../../utils/versionNueva';
 import { maxHorasNoPuede, contarHorasNoPuede } from '../../utils/limiteHoras';
-import { esInscripcionIndividual, matrizComunes, sugerirParejas, unirNoDisponibles } from '../../utils/mixing';
+import { esInscripcionIndividual, esAmericano, matrizComunes, sugerirParejas, unirNoDisponibles } from '../../utils/mixing';
+import { partidosConHora as partidosDelAmericano, categoriasAmericano, normalizarAmericano, americanoVigente, diaCorto } from '../../utils/americano';
+import AmericanoPanel from './AmericanoPanel';
 import { crearParrilla, intervalosExternos, agendaDeCuadros, crearAgenda, elegirHueco, ocupar, ocuparPartido, liberar, huecosComunes, parsearTiempo, textoTiempo, disponibleEn, horasBloqueadas, parejaLibre, pistaLibre, colocarPorAfinidad, restarTramos, horasDeInicio, etiquetaHora, toMin as aMinutos } from '../../utils/torneoHorarios';
 
 const HOURS = [
@@ -412,6 +414,9 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
   const [mixElegido, setMixElegido] = useState(null);
   const [mixPropuesta, setMixPropuesta] = useState(null);
   const [mixTrabajando, setMixTrabajando] = useState(false);
+  // «🎾 Americano» (7/12/2026): página de las rondas y resultados del
+  // americano (AmericanoPanel), en vez de formar parejas fijas.
+  const [showAmericano, setShowAmericano] = useState(false);
   // Editor de pistas durante el torneo (panel modal)
   const [showCourtsEditor, setShowCourtsEditor] = useState(false);
   // Dropdown "Más opciones" en la cabecera del cuadro. Agrupa las acciones
@@ -736,6 +741,22 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tournamentKey]);
 
+  // Un americano con rondas al que una versión vieja del panel (la app 1.1.7,
+  // o una pestaña abierta antes del americano), que no lo conoce, le cambió
+  // el tipo de inscripción: sigue siendo americano (este panel no deja
+  // cambiar el tipo de un americano con rondas). Se vuelve a poner y lo
+  // guarda el autoguardado; mientras, los bloqueos y la web ya lo tratan como
+  // americano (americanoVigente).
+  useEffect(() => {
+    if (!dbLoaded || conflictoRemoto) return;
+    if (esAmericano(tConfig) || !americanoVigente(tConfig)) return;
+    setTConfig(prev => (esAmericano(prev) || !americanoVigente(prev)
+      ? prev
+      : { ...prev, registrationMode: 'individual', maxUnavailableHours: null }));
+    toast('Este torneo es un americano con rondas y una versión vieja del panel le había cambiado el tipo de inscripción: se ha vuelto a poner «Americano».', 'info', 9000);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dbLoaded, conflictoRemoto, tConfig.registrationMode, tConfig.mixingFormat, tConfig.americano]);
+
   // Autosave a Supabase (debounced 1.2s) — solo después de haber cargado de DB
   // para no pisar datos remotos con estado local inicial.
   // El último snapshot pendiente vive en un ref para poder volcarlo al
@@ -894,7 +915,7 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
   ocupadoRef.current = !!(editingTime || editingParticipant || editingRegAvail || savingRegAvail || editingScoreId
     || recipientPickerOpen || recipientPickerSending || subiendoCartel || matchesListPdfLoading
     || showFormatPicker || showSeedsPanel || showCourtsEditor || exportandoRef.current
-    || mixTrabajando || mixPropuesta);
+    || mixTrabajando || mixPropuesta || showAmericano);
   useEffect(() => registrarTrabajoPendiente(async ({ manual = false } = {}) => {
     // Con la barra roja hay cambios que no se han podido guardar: que decida el admin.
     if (conflictoRemotoRef.current) return false;
@@ -947,7 +968,7 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
         const [y2] = endDate.split('-');
         return Number(mm) >= Number(m1) ? y1 : y2;
       };
-      const partidos = []; // { court_id, date, ini, fin } de cada partido con hora y pista
+      const partidos = []; // { court_id, date, ini, fin, tipo } de cada partido con hora y pista
       if (dbStatus !== 'draft') {
         const add = (roundsObj) => Object.entries(roundsObj || {}).forEach(([ct, catR]) => {
           (catR || []).forEach(round => (round || []).forEach(m => {
@@ -958,11 +979,22 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
             if (date < startDate || date > endDate) return;
             const ini = toMin(t.hora);
             const fin = Math.min(ini + durDe(ct), 24 * 60 - 1);
-            partidos.push({ court_id: porNum[t.pista], date, ini, fin });
+            partidos.push({ court_id: porNum[t.pista], date, ini, fin, tipo: 'torneo' });
           }));
         });
         add(rounds);
         add(consRounds);
+        // Americano (7/12/2026): cada partido de cada ronda, con tipo
+        // 'americano' (los paneles viejos solo tocan los 'torneo': así no
+        // los borran al no verlos en su cuadro). También si un panel viejo
+        // le cambió el tipo de inscripción (americanoVigente): si no, aquí se
+        // borrarían todos sus bloqueos.
+        if (americanoVigente(tConfig)) {
+          partidosDelAmericano(tConfig).forEach(p => {
+            if (!porNum[p.pista] || p.fecha < startDate || p.fecha > endDate) return;
+            partidos.push({ court_id: porNum[p.pista], date: p.fecha, ini: p.ini, fin: Math.min(p.fin, 24 * 60 - 1), tipo: 'americano' });
+          });
+        }
       }
       const [bl, bk] = await Promise.all([
         supabase.from('blocked_slots').select('id, court_id, date, time_slot, tipo, tournament_id')
@@ -973,10 +1005,11 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
       if (bl.error) { console.warn('No se pudieron leer los bloqueos del torneo:', bl.error.message); return; }
       // Los de este torneo de otras fechas (si se movieron los días) también se limpian.
       const fuera = await supabase.from('blocked_slots').select('id')
-        .eq('tipo', 'torneo').eq('tournament_id', tournamentKey)
+        .in('tipo', ['torneo', 'americano']).eq('tournament_id', tournamentKey)
         .or(`date.lt.${startDate},date.gt.${endDate}`);
-      const propios = (bl.data || []).filter(b => b.tipo === 'torneo' && b.tournament_id === tournamentKey);
-      const ajenos = [...(bl.data || []).filter(b => !(b.tipo === 'torneo' && b.tournament_id === tournamentKey)), ...(bk.error ? [] : (bk.data || []))];
+      const esPropio = (b) => (b.tipo === 'torneo' || b.tipo === 'americano') && b.tournament_id === tournamentKey;
+      const propios = (bl.data || []).filter(esPropio);
+      const ajenos = [...(bl.data || []).filter(b => !esPropio(b)), ...(bk.error ? [] : (bk.data || []))];
       // Tramo [inicio, fin) en minutos; null si la fila está mal formada (así
       // se ignora igual al restar y al mirar solapes).
       const tramoDe = (o) => {
@@ -1003,7 +1036,7 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
           .filter(Boolean);
         restarTramos([p.ini, p.fin], ocupados).forEach(([ini, fin]) => {
           const time_slot = `${hhmm(ini)} - ${hhmm(fin)}`;
-          deseados.set(`${p.court_id}|${p.date}|${time_slot}`, { court_id: p.court_id, date: p.date, time_slot, ini, fin });
+          deseados.set(`${p.court_id}|${p.date}|${time_slot}`, { court_id: p.court_id, date: p.date, time_slot, ini, fin, tipo: p.tipo });
         });
       });
       const borrar = [
@@ -1014,7 +1047,7 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
       const { data: ses } = await supabase.auth.getSession();
       const insertar = [...deseados.entries()]
         .filter(([k, f]) => !yaEstan.has(k) && !solapa(f))
-        .map(([, f]) => ({ court_id: f.court_id, date: f.date, time_slot: f.time_slot, tipo: 'torneo', tournament_id: tournamentKey, created_by: ses?.session?.user?.id || null }));
+        .map(([, f]) => ({ court_id: f.court_id, date: f.date, time_slot: f.time_slot, tipo: f.tipo || 'torneo', tournament_id: tournamentKey, created_by: ses?.session?.user?.id || null }));
       // Primero se pone lo nuevo y luego se quita lo viejo: así ningún rato
       // del partido se queda sin bloquear entre las dos escrituras (y si
       // falla la primera, sigue el bloqueo viejo). Nunca chocan: lo que se
@@ -1044,7 +1077,7 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
     if (!dbLoaded) return;
     const t = setTimeout(() => { syncBlocksFnRef.current(); }, 2500);
     return () => clearTimeout(t);
-  }, [dbLoaded, dbStatus, rounds, consRounds, tConfig.startDate, tConfig.endDate, tConfig.matchDurationByCategory, tConfig.courtsCount, tConfig.courtNames]);
+  }, [dbLoaded, dbStatus, rounds, consRounds, tConfig.startDate, tConfig.endDate, tConfig.matchDurationByCategory, tConfig.courtsCount, tConfig.courtNames, tConfig.americano, tConfig.mixingFormat, tConfig.registrationMode]);
 
   // Carga las reservas externas (gente que ha reservado pista normal) en
   // el rango de fechas del torneo. Las usa el scheduler para no pisar
@@ -1083,7 +1116,7 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
       // torneo son sus propios partidos: ninguno cuenta como ocupado. Sí
       // cuentan los entrenos y los partidos de otro torneo.
       const blocked = (bl.error ? [] : (bl.data || []))
-        .filter(b => b.tipo !== 'bloqueado' && !(b.tipo === 'torneo' && b.tournament_id === tournamentKey));
+        .filter(b => b.tipo !== 'bloqueado' && !((b.tipo === 'torneo' || b.tipo === 'americano') && b.tournament_id === tournamentKey));
       // Si las pistas no se pueden leer no sabemos a qué pista va cada
       // reserva: en vez de tirarlas todas, bloquean todas las pistas del
       // torneo (mejor pasarse que pisar una reserva real) y avisamos.
@@ -1472,6 +1505,109 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
     return true;
   };
 
+  // ── Americano (7/12/2026) ──────────────────────────────────────────────
+  // Inscripción individual y, en vez de formar parejas fijas, las parejas
+  // cambian en cada ronda: «🎾 Americano» (AmericanoPanel) reparte las rondas
+  // y apunta los resultados en tConfig.americano.
+  const esAmericanoT = esAmericano(tConfig);
+  // Con las inscripciones de pareja: en el americano no se usan y el panel
+  // avisa si hay alguna (de antes de hacerlo americano).
+  const cargarAmericano = () => Promise.all([cargarSueltos(), loadRegistrations()]);
+  const abrirAmericano = async () => {
+    setShowAmericano(true);
+    await cargarAmericano();
+  };
+  // Publicar (o quitar de la web) el americano: la misma bandera que el
+  // cuadro (bracketPublished), que también cierra las inscripciones. Se
+  // guarda al momento, con lo último de la pantalla (sin correos: no hay
+  // parejas a las que avisar).
+  const publicarAmericano = async (publicar) => {
+    if (!publishedId) return;
+    const que = publicar ? 'publicado el americano' : 'quitado el americano de la web';
+    const alDia = await comprobarAlDia();
+    if (alDia === false) { avisarNoHecho(que); return; }
+    if (alDia && alDia.data) { marcarConflicto(MENSAJE_CAMBIOS_FUERA); avisarNoHecho(que, 'fuera'); return; }
+    let texto;
+    if (publicar) {
+      texto = 'Los jugadores verán en la web del torneo las rondas (quién juega con quién, a qué hora y en qué pista), los resultados y la clasificación.\n\nAl publicarlo se cierran las inscripciones.\n\nOjo: las apps de las tiendas hasta la 1.1.7 todavía no enseñan las rondas. Quien las use tiene que mirarlas en padelmedina.com desde el navegador (el enlace del correo ya abre la web).';
+      const deadlineStr = tConfig.registrationDeadline;
+      const deadlineTime = tConfig.registrationDeadlineTime || '23:59';
+      if (deadlineStr && serverNowMs() < new Date(`${deadlineStr}T${deadlineTime}:00`).getTime()) {
+        const fmtDay = new Date(deadlineStr + 'T12:00:00').toLocaleDateString('es-ES', { weekday: 'long', day: 'numeric', month: 'long' });
+        texto = `⚠️ El plazo de inscripción todavía está abierto hasta el ${fmtDay} a las ${deadlineTime}.\n\n${texto}`;
+      }
+    } else {
+      texto = 'Dejará de verse en la web, y el enlace del torneo vuelve a la inscripción (si el plazo sigue abierto, se puede apuntar gente otra vez).';
+    }
+    const ok = await confirmDialog(texto, publicar
+      ? { title: 'Publicar el americano', okText: 'Publicar' }
+      : { title: 'Quitar de la web', okText: 'Quitar', danger: true });
+    if (!ok) return;
+    const foto = ultimaFotoRef.current?.config || { ...tConfig, rounds, consRounds, participants, phase };
+    const { error, conflicto } = await escribirConfig({ ...foto, bracketPublished: publicar }, publicar ? { status: 'open' } : {}, false);
+    if (error) {
+      // Con conflicto ya sale la barra roja y su aviso.
+      if (!conflicto) toast(`No se ha ${que}: ${error.message || error}`, 'error', 9000);
+      return;
+    }
+    setTConfig(prev => ({ ...prev, bracketPublished: publicar }));
+    toast(publicar ? '📢 Americano publicado en la web.' : '🙈 El americano ya no se ve en la web.', 'success');
+    if (publicar) await avisarAmericanoPorCorreo();
+  };
+  // Al publicarlo, el correo de «cuadro publicado» (el mismo de los cuadros)
+  // a los que salen en las rondas y tienen correo: su correo de inscripción
+  // les dice que se les avisará. Solo si el admin dice que sí. Los apuntados
+  // que no están en ninguna ronda (categoría sin repartir, apuntados después
+  // o dejados fuera) no lo reciben: no se encontrarían en la página.
+  // El enlace es /americano/<id> (la misma página que /torneos/<id>/cuadro)
+  // para que la app de Android de las tiendas no se lo quede (ver App.jsx).
+  const avisarAmericanoPorCorreo = async () => {
+    const emailRe = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    const correoDe = (s) => (s.player1_email || '').trim().toLowerCase();
+    const foto = ultimaFotoRef.current?.config || tConfig;
+    const enRondas = new Set();
+    categoriasAmericano(foto).forEach((c) => {
+      normalizarAmericano(foto.americano?.[c]).rondas.forEach((r) => {
+        r.partidos.forEach((p) => [...p.a, ...p.b].forEach((id) => enRondas.add(id)));
+        r.descansan.forEach((id) => enRondas.add(id));
+      });
+    });
+    const emails = [...new Set(sueltos
+      .filter(s => enRondas.has(s.id))
+      .map(correoDe)
+      .filter(e => emailRe.test(e)))];
+    // Personas (por correo) que se quedan sin aviso: quien está en dos
+    // categorías y sale en las rondas de una ya lo recibe por esa.
+    const avisados = new Set(emails);
+    const sinRonda = new Set(sueltos
+      .filter(s => !enRondas.has(s.id))
+      .map(correoDe)
+      .filter(e => emailRe.test(e) && !avisados.has(e))).size;
+    if (emails.length === 0) return;
+    const nota = sinRonda === 0 ? ''
+      : sinRonda === 1 ? ' (Hay 1 apuntado que no está en ninguna ronda: a ese no se le avisa.)'
+      : ` (Hay ${sinRonda} apuntados que no están en ninguna ronda: a esos no se les avisa.)`;
+    const ok = await confirmDialog(
+      `¿Avisamos por correo a ${emails.length === 1 ? 'el jugador de las rondas' : `los ${emails.length} jugadores de las rondas`} de que ya pueden verlas en la web?${nota}`,
+      { title: 'Avisar por correo', okText: 'Sí, avisar', cancelText: 'No' }
+    );
+    if (!ok) return;
+    try {
+      const { data: fnData, error: fnErr } = await supabase.functions.invoke('send-bracket-published', {
+        body: { emails, tournamentName: tConfig.name || 'Torneo', tournamentUrl: `${origenPublico()}/americano/${publishedId}`, kind: 'published' },
+      });
+      if (fnErr || (fnData && fnData.error)) {
+        toast(`Error al enviar correos: ${fnErr?.message || fnData?.error || 'desconocido'}`, 'error');
+        return;
+      }
+      const sent = fnData?.sent ?? emails.length;
+      const failed = fnData?.failed ?? 0;
+      toast(`📧 Enviado a ${sent} jugador${sent === 1 ? '' : 'es'}${failed > 0 ? ` (${failed} fallido${failed === 1 ? '' : 's'})` : ''}`, 'success');
+    } catch (e) {
+      toast('Error al enviar correos: ' + (e.message || e), 'error');
+    }
+  };
+
   // Forma la pareja A + B (dos sueltos de la misma categoría y sin pareja).
   // Devuelve true si la ha creado.
   const formarPareja = async (x, y) => {
@@ -1758,7 +1894,9 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
 
   const downloadRegistrationsCsv = () => {
     const manualOnly = participants.filter(p => !regsList.some(r => r.id === p.id));
-    if (regsList.length === 0 && manualOnly.length === 0) { toast('No hay inscripciones que exportar.', 'error'); return; }
+    // En el americano, los jugadores (se apuntan solos: una fila cada uno).
+    const delAmericano = esAmericanoT ? sueltos : [];
+    if (regsList.length === 0 && manualOnly.length === 0 && delAmericano.length === 0) { toast('No hay inscripciones que exportar.', 'error'); return; }
     const headers = ['Origen','Categoría','Jugador 1','Email 1','Tel 1','Talla 1','Jugador 2','Email 2','Tel 2','Talla 2','Estado pago','Método pago','Importe','Pagado en','Fecha inscripción'];
     const onlineRows = regsList.map(r => [
       'Online',
@@ -1778,7 +1916,18 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
       '', '', '', p.player2_shirt_size || '',
       '', '', '', '', '',
     ]);
-    const csv = [headers, ...onlineRows, ...manualRows].map(row => row.map(csvEscape).join(',')).join('\n');
+    const americanoRows = delAmericano.map(s => [
+      s.player1_email || s.player1_phone ? 'Online (americano)' : 'En el club (americano)',
+      s.category || '',
+      s.player1_name, s.player1_email || '', s.player1_phone || '', s.player1_shirt_size || '',
+      '', '', '', '',
+      s.payment_status || '',
+      paymentMethodLabel(s.payment_method),
+      s.amount_paid != null ? Number(s.amount_paid).toFixed(2) : '',
+      s.paid_at ? new Date(s.paid_at).toLocaleString('es-ES') : '',
+      s.created_at ? new Date(s.created_at).toLocaleString('es-ES') : '',
+    ]);
+    const csv = [headers, ...onlineRows, ...manualRows, ...americanoRows].map(row => row.map(csvEscape).join(',')).join('\n');
     // BOM para que Excel detecte UTF-8 con tildes
     descargarTexto('\uFEFF' + csv, `inscripciones_${(tConfig.name || 'torneo').replace(/[^a-z0-9]+/gi, '_')}.csv`, 'text/csv;charset=utf-8;');
   };
@@ -5350,6 +5499,36 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
     );
   }
 
+  // ── Página «🎾 Americano» (7/12/2026) ──────────────────────────────────
+  if (showAmericano) {
+    return (
+      <AmericanoPanel
+        tConfig={tConfig}
+        setTConfig={setTConfig}
+        sueltos={sueltos}
+        setSueltos={setSueltos}
+        cargarSueltos={cargarAmericano}
+        loadingSueltos={loadingSueltos}
+        tournamentId={publishedId}
+        dbStatus={dbStatus}
+        bloqueado={!!conflictoRemoto}
+        alDia={mixingAlDia}
+        comprobarAlDia={comprobarAlDia}
+        marcarConflictoFuera={() => marcarConflicto(MENSAJE_CAMBIOS_FUERA)}
+        avisarNoHecho={avisarNoHecho}
+        exportandoRef={exportandoRef}
+        cambiarPagoSuelto={cambiarPagoSuelto}
+        borrarSuelto={borrarSuelto}
+        getCourtName={getCourtName}
+        pistaUuid={(n) => courtIdByNumRef.current?.[n]}
+        parejasInscritas={regsList}
+        publicar={publicarAmericano}
+        bannerConflicto={bannerConflicto}
+        onVolver={() => setShowAmericano(false)}
+      />
+    );
+  }
+
   // ── Página inline de Inscripciones ──────────────────────────────────────
   // Va ANTES de los if(phase===...) para que tenga prioridad sobre cualquier
   // fase. Cuando el admin pulsa "📋 Inscripciones" entramos en una vista
@@ -5539,6 +5718,8 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
         push(p.player1_shirt_size);
         push(p.player2_shirt_size);
       });
+      // En el americano los jugadores se apuntan solos (no hay parejas).
+      if (esAmericanoT) sueltos.forEach(s => push(s.player1_shirt_size));
       return { counts, unassigned, total };
     })();
     const setManualShirtSize = (id, field, value) => {
@@ -5557,7 +5738,9 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
               <p style={{ margin: '0.25rem 0 0', fontSize: '0.85rem', color: '#64748B' }}>
                 {regsList.length} pareja{regsList.length === 1 ? '' : 's'} online
                 {manualParticipants.length > 0 && ` · ${manualParticipants.length} manual${manualParticipants.length === 1 ? '' : 'es'}`}
-                {sueltos.some(s => !s.pareja_id) && ` · 🔀 ${sueltos.filter(s => !s.pareja_id).length} jugador(es) sin pareja (en «Formar parejas»)`}
+                {esAmericanoT
+                  ? sueltos.length > 0 && ` · 🎾 ${sueltos.length} jugador${sueltos.length === 1 ? '' : 'es'} del americano (en «🎾 Americano»)`
+                  : sueltos.some(s => !s.pareja_id) && ` · 🔀 ${sueltos.filter(s => !s.pareja_id).length} jugador(es) sin pareja (en «Formar parejas»)`}
                 {tConfig.gift === 'shirt' && ' · 🎁 Camiseta'}
                 {tConfig.registrationFeeEnabled && tConfig.registrationFeeAmount > 0 && ` · 💳 ${tConfig.registrationFeeAmount}€/jugador`}
               </p>
@@ -6119,6 +6302,25 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
                 <input type="date" value={tConfig.endDate || ''} min={tConfig.startDate || ''} onChange={e => setTConfig({...tConfig, endDate: e.target.value})} style={{ width: '100%', padding: '0.75rem', borderRadius: '0.75rem', border: '1.5px solid #CBD5E1', backgroundColor: 'white', color: '#0F172A', cursor: 'pointer', boxSizing: 'border-box' }} />
               </div>
             </div>
+            {(() => {
+              // Americano con rondas en un día que ya no está entre las fechas:
+              // sus pistas dejan de bloquearse (syncTournamentBlocks) y la web
+              // sigue diciendo ese día.
+              if (!tConfig.startDate || !tConfig.endDate) return null;
+              const fuera = categoriasAmericano(tConfig)
+                .map(c => ({ c, dia: normalizarAmericano(tConfig.americano?.[c]).ajustes.dia }))
+                .filter(({ dia }) => dia && (dia < tConfig.startDate || dia > tConfig.endDate));
+              if (!fuera.length) return null;
+              const partes = fuera.map(({ c, dia }) => `${c} (${diaCorto(dia)})`);
+              const lista = partes.length === 1 ? partes[0] : `${partes.slice(0, -1).join(', ')} y ${partes[partes.length - 1]}`;
+              return (
+                <p data-americano-fechas style={{ margin: 0, padding: '0.55rem 0.7rem', borderRadius: '0.6rem', background: '#FEF2F2', border: '1px solid #FECACA', fontSize: '0.78rem', color: '#991B1B', fontWeight: 700, lineHeight: 1.45 }}>
+                  ⚠️ {fuera.length === 1
+                    ? `El americano de ${fuera[0].c} está puesto el ${diaCorto(fuera[0].dia)}, fuera de estas fechas: sus pistas no se bloquean y la web sigue diciendo ese día. Cámbialo en «🎾 Americano».`
+                    : `Los americanos de ${lista} están puestos fuera de estas fechas: sus pistas no se bloquean y la web sigue diciendo esos días. Cámbialos en «🎾 Americano».`}
+                </p>
+              );
+            })()}
 
             <div>
               <label style={{ display: 'block', marginBottom: '0.4rem', fontSize: '0.85rem', fontWeight: 700, color: '#1E293B' }}>Plazo de Inscripción</label>
@@ -6256,6 +6458,8 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
               </select>
             </div>
 
+            {/* El americano no tiene cuadro: sin formato por categoría. */}
+            {!esAmericanoT && (
             <div style={{ padding: '1rem', backgroundColor: '#F8FAFC', borderRadius: '0.75rem', border: '1px solid #E2E8F0' }}>
               <label style={{ display: 'block', marginBottom: '0.75rem', fontSize: '0.85rem', fontWeight: 800, color: '#334155' }}>
                 Formato por categoría
@@ -6307,6 +6511,7 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
                 </div>
               )}
             </div>
+            )}
 
             {/* ── Pistas asignadas por categoría ── */}
             <div style={{ padding: '1rem', backgroundColor: '#F0F9FF', borderRadius: '0.75rem', border: '1px solid #BAE6FD' }}>
@@ -6388,25 +6593,72 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
                 👥 Tipo de inscripción online
               </label>
               <p style={{ margin: '0 0 0.6rem', fontSize: '0.75rem', color: '#1D4ED8', lineHeight: 1.5 }}>
-                <strong>Por parejas</strong>: cada pareja se apunta junta, como siempre. <strong>Individual (mixing)</strong>: cada jugador se apunta solo y tú formas las parejas en «🔀 Formar parejas».
+                <strong>Por parejas</strong>: cada pareja se apunta junta, como siempre. <strong>Individual (mixing)</strong>: cada jugador se apunta solo y tú formas las parejas en «🔀 Formar parejas». <strong>Americano</strong>: cada jugador se apunta solo y en cada ronda cambia de compañero y de rivales; gana quien más juegos sume.
               </p>
               <select
                 id="tipo-inscripcion"
-                value={esIndividual ? 'individual' : 'parejas'}
-                onChange={e => setTConfig({ ...tConfig, registrationMode: e.target.value === 'individual' ? 'individual' : null })}
+                data-tipo-inscripcion
+                value={esAmericanoT ? 'americano' : (esIndividual ? 'individual' : 'parejas')}
+                onChange={async e => {
+                  const v = e.target.value;
+                  // Con rondas del americano repartidas no se cambia el tipo
+                  // (se quedarían sin verse); ni se pasa a americano con
+                  // parejas o cuadro (el americano no los usa).
+                  const conRondas = Object.values(tConfig.americano || {}).some(a => Array.isArray(a?.rondas) && a.rondas.length > 0);
+                  if (esAmericanoT && v !== 'americano' && conRondas) {
+                    toast('Este americano ya tiene rondas: para cambiar el tipo, primero borra las rondas en «🎾 Americano».', 'error', 8000);
+                    return;
+                  }
+                  if (v === 'americano' && !esAmericanoT && (participants.length > 0 || Object.keys(rounds || {}).length > 0)) {
+                    toast('Este torneo ya tiene parejas o cuadro. Para hacerlo americano, empieza con un torneo nuevo (o reinicia este).', 'error', 9000);
+                    return;
+                  }
+                  // Los apuntados al americano no dijeron a qué horas no
+                  // pueden: en el mixing o por parejas saldrían como que
+                  // pueden a cualquier hora.
+                  if (esAmericanoT && v !== 'americano' && sueltos.length > 0) {
+                    const k = sueltos.length;
+                    const ok = await confirmDialog(
+                      `${k === 1 ? 'Hay 1 jugador apuntado' : `Hay ${k} jugadores apuntados`} al americano, sin decir a qué horas no ${k === 1 ? 'puede' : 'pueden'} jugar (en el americano no se pregunta). Si cambias el tipo, ${k === 1 ? 'saldrá' : 'saldrán'} como que ${k === 1 ? 'puede' : 'pueden'} a cualquier hora.\n\n¿Cambiar el tipo igualmente?`,
+                      { title: 'Dejar de ser americano', okText: 'Cambiar el tipo' }
+                    );
+                    if (!ok) return;
+                  }
+                  // Las inscripciones de pareja (aún sin confirmar) no entran
+                  // en el americano: cada jugador va por su cuenta.
+                  if (v === 'americano' && !esAmericanoT && regsList.length > 0) {
+                    const k = regsList.length;
+                    const ok = await confirmDialog(
+                      `${k === 1 ? 'Hay 1 inscripción de pareja' : `Hay ${k} inscripciones de pareja`}. En el americano no se usan: cada jugador se apunta solo y las parejas cambian cada ronda. Tendrás que añadir a esos jugadores en «🎾 Americano».\n\n¿Hacerlo americano igualmente?`,
+                      { title: 'Pasar a americano', okText: 'Hacerlo americano' }
+                    );
+                    if (!ok) return;
+                  }
+                  setTConfig(prev => (v === 'americano'
+                    // Sin horas «no puede» en el americano: tampoco máximo.
+                    ? { ...prev, registrationMode: 'individual', mixingFormat: 'americano', maxUnavailableHours: null }
+                    : { ...prev, registrationMode: v === 'individual' ? 'individual' : null, mixingFormat: null }));
+                }}
                 style={{ width: '100%', padding: '0.6rem 0.75rem', borderRadius: '0.625rem', border: '1.5px solid #BFDBFE', fontSize: '0.875rem', cursor: 'pointer', backgroundColor: 'white', color: '#0F172A' }}
               >
                 <option value="parejas">Por parejas</option>
-                <option value="individual">Individual (mixing): cada jugador se apunta solo</option>
+                <option value="individual">Individual (mixing): cada jugador se apunta solo y el club forma las parejas</option>
+                <option value="americano">Americano: cada jugador se apunta solo y las parejas cambian cada ronda</option>
               </select>
-              {esIndividual && (
+              {esIndividual && !esAmericanoT && (
                 <p style={{ margin: '0.6rem 0 0', fontSize: '0.75rem', color: '#1E3A8A', lineHeight: 1.5 }}>
                   Cada jugador deja su nombre, correo, teléfono y las horas en las que no puede. Si hay cuota, es por jugador y se paga en el club: la pasarela con tarjeta cobra por pareja.
                 </p>
               )}
+              {esAmericanoT && (
+                <p data-aviso-americano style={{ margin: '0.6rem 0 0', fontSize: '0.75rem', color: '#1E3A8A', lineHeight: 1.5 }}>
+                  Cada jugador deja su nombre, correo y teléfono (no se piden horas «no puede»). Después, en la inscripción, en «🎾 Americano» eliges el día, la hora, las pistas y las rondas, se reparten las rondas y se apuntan los resultados. Si hay cuota, es por jugador y se paga en el club.
+                </p>
+              )}
             </div>
 
-            {/* ── Máximo de horas «no puede» (7/12/2026) ── */}
+            {/* ── Máximo de horas «no puede» (7/12/2026) ── (no en el americano) */}
+            {!esAmericanoT && (
             <div style={{ padding: '1rem', backgroundColor: '#FEF2F2', borderRadius: '0.75rem', border: '1px solid #FECACA' }}>
               <label htmlFor="max-horas-no-puede" style={{ display: 'block', marginBottom: '0.4rem', fontSize: '0.85rem', fontWeight: 800, color: '#991B1B' }}>
                 ⛔ Máximo de horas «no puede»
@@ -6428,6 +6680,7 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
                 style={{ width: '100%', padding: '0.6rem 0.75rem', borderRadius: '0.625rem', border: '1.5px solid #FECACA', fontSize: '0.875rem', backgroundColor: 'white', color: '#0F172A', boxSizing: 'border-box' }}
               />
             </div>
+            )}
 
             {/* ── Regalo por inscripción ── */}
             <div style={{ padding: '1rem', backgroundColor: '#F0F9FF', borderRadius: '0.75rem', border: '1px solid #BAE6FD' }}>
@@ -7245,21 +7498,30 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
               </button>
             )}
             
-            {publishedId && (
+            {/* Pasa las parejas inscritas al cuadro: el americano no tiene parejas. */}
+            {publishedId && !esAmericanoT && (
               <button onClick={syncRegistrations} disabled={syncing} style={{ padding: '0.5rem 1rem', borderRadius: '0.75rem', backgroundColor: '#0F172A', color: 'white', border: 'none', fontWeight: 700, fontSize: '0.8rem', cursor: syncing ? 'wait' : 'pointer', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
                 <svg style={{ animation: syncing ? 'spin 1s linear infinite' : 'none' }} width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
                 Sincronizar (Web)
               </button>
             )}
+            {/* En el americano no hay parejas: los jugadores están en «🎾 Americano». */}
+            {!esAmericanoT && (
             <button onClick={abrirJugadores} title="Lista de jugadores por categoría (se puede descargar en PDF)" style={{ padding: '0.5rem 1rem', borderRadius: '0.75rem', backgroundColor: '#DC2626', color: 'white', border: 'none', fontWeight: 700, fontSize: '0.8rem', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
               👥 Jugadores (PDF)
             </button>
+            )}
             {publishedId && (
               <button onClick={openRegistrationsPanel} style={{ padding: '0.5rem 1rem', borderRadius: '0.75rem', backgroundColor: '#7C3AED', color: 'white', border: 'none', fontWeight: 700, fontSize: '0.8rem', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
                 📋 Inscripciones
               </button>
             )}
-            {publishedId && (esIndividual || sueltos.length > 0) && (() => {
+            {publishedId && esAmericanoT && (
+              <button data-abrir-americano onClick={abrirAmericano} title="Jugadores, rondas, resultados y clasificación del americano" style={{ padding: '0.5rem 1rem', borderRadius: '0.75rem', backgroundColor: '#0891B2', color: 'white', border: 'none', fontWeight: 700, fontSize: '0.8rem', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                🎾 Americano{sueltos.length > 0 ? ` (${sueltos.length} jugador${sueltos.length === 1 ? '' : 'es'})` : ''}
+              </button>
+            )}
+            {publishedId && !esAmericanoT && (esIndividual || sueltos.length > 0) && (() => {
               const sinPareja = sueltos.filter(s => !s.pareja_id).length;
               return (
                 <button data-abrir-mixing onClick={abrirMixing} title="Jugadores que se han apuntado solos: forma las parejas" style={{ padding: '0.5rem 1rem', borderRadius: '0.75rem', backgroundColor: '#0891B2', color: 'white', border: 'none', fontWeight: 700, fontSize: '0.8rem', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
@@ -7267,6 +7529,7 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
                 </button>
               );
             })()}
+            {!esAmericanoT && (
             <button
               onClick={() => setShowSeedsPanel(true)}
               disabled={participants.length < 2}
@@ -7275,6 +7538,7 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
             >
               🏆 Cabezas de Serie
             </button>
+            )}
           </div>
         </div>
 
@@ -7369,6 +7633,38 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
         </div>
 
         <div style={{ backgroundColor: 'white', padding: '1.5rem', borderRadius: '1.25rem', border: '1px solid #E2E8F0', boxShadow: '0 4px 6px -1px rgba(0,0,0,0.05)' }}>
+          {esAmericanoT ? (() => {
+            // Americano: sin parejas ni cuadro. Los jugadores por categoría y
+            // el botón a «🎾 Americano» (rondas, resultados, clasificación).
+            const catsT = (tConfig.categories || '').split(',').map(c => c.trim()).filter(Boolean);
+            const catsAm = [...new Set([...catsT, ...sueltos.map(x => x.category).filter(Boolean)])];
+            return (
+              <div data-americano-inscripcion style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                <h4 style={{ margin: 0, fontSize: '1rem', fontWeight: 900, color: '#0F172A' }}>🎾 Americano</h4>
+                <p style={{ margin: 0, fontSize: '0.85rem', color: '#475569', lineHeight: 1.5 }}>
+                  Cada jugador se apunta solo. En «🎾 Americano» eliges el día, la hora, las pistas y las rondas, y se reparten las rondas: en cada una cambian el compañero y los rivales. Allí también se apuntan los resultados y sale la clasificación.
+                </p>
+                {!publishedId || dbStatus === 'draft' ? (
+                  <p style={{ margin: 0, fontSize: '0.8rem', color: '#92400E', fontWeight: 700 }}>Pulsa «Publicar Link» para que los jugadores se puedan apuntar.</p>
+                ) : (
+                  <ul style={{ margin: 0, paddingLeft: '1.1rem', fontSize: '0.85rem', color: '#0F172A', lineHeight: 1.6 }}>
+                    {catsAm.map(c => {
+                      const k = sueltos.filter(x => x.category === c).length;
+                      return <li key={c}><strong>{c}</strong>: {k} jugador{k === 1 ? '' : 'es'} apuntado{k === 1 ? '' : 's'}</li>;
+                    })}
+                  </ul>
+                )}
+                {publishedId && (
+                  <button data-abrir-americano onClick={abrirAmericano} style={{ width: '100%', minHeight: '48px', padding: '0.9rem', borderRadius: '0.75rem', border: 'none', backgroundColor: '#16A34A', color: 'white', fontWeight: 800, fontSize: '1.02rem', cursor: 'pointer' }}>
+                    🎾 Abrir el americano (rondas y resultados)
+                  </button>
+                )}
+                <button onClick={() => setPhase('config')} style={{ border: 'none', background: 'none', color: '#64748B', cursor: 'pointer', padding: '0.5rem 0 0', fontWeight: 600, fontSize: '0.85rem', margin: '0 auto', minHeight: '44px' }}>
+                  ← Atrás a Configuración
+                </button>
+              </div>
+            );
+          })() : (<>
           <form onSubmit={addParticipant} style={{ marginBottom: '1.5rem' }}>
             <div className="tm-add-form">
               <input
@@ -7534,6 +7830,7 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
           <button onClick={() => setPhase('config')} style={{ border: 'none', background: 'none', color: '#64748B', cursor: 'pointer', padding: '1rem 0 0 0', fontWeight: 600, fontSize: '0.85rem', display: 'flex', alignItems: 'center', gap: '0.4rem', margin: '0 auto' }}>
             ← Atrás a Configuración
           </button>
+          </>)}
         </div>
       </div>
 

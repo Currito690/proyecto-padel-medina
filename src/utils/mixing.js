@@ -12,6 +12,11 @@ import { horasBloqueadas, disponibleEn } from './torneoHorarios.js';
 // ¿El torneo es de inscripción individual (mixing)?
 export const esInscripcionIndividual = (config) => config?.registrationMode === 'individual';
 
+// ¿Es un AMERICANO? (7/12/2026) Inscripción individual y, en vez de parejas
+// fijas, las parejas cambian en cada ronda (src/utils/americano.js). No pide
+// las horas «no puede» ni tiene máximo de horas.
+export const esAmericano = (config) => esInscripcionIndividual(config) && config?.mixingFormat === 'americano';
+
 // Huecos de la parrilla en los que cabe un partido entero de `dur` minutos
 // (desde el corte, como huecosComunes).
 function huecosValidos(parrilla, dur) {

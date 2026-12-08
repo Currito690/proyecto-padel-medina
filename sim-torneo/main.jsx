@@ -6,6 +6,11 @@
 //   node sim-torneo/generar-datos.mjs                   → regenera datos.js
 //   http://localhost:4175/?vista=cuadro                 → página PÚBLICA del cuadro
 //     (usa sim-torneo/cuadro.json, una config ya generada, como cuadro publicado)
+//   http://localhost:4175/?americano=1                  → AMERICANO abierto en el panel,
+//     con sueltos de prueba (&rondas=1, &jugadores=9,8,5, &pistas=N: ver abajo)
+//   http://localhost:4175/?vista=cuadro&americano=1     → página PÚBLICA del americano
+//   http://localhost:4175/?vista=inscripcion&americano=1 → inscripción a un americano
+//   http://localhost:4175/?abrir=1 (sola o con lo demás) → panel directo en el editor del torneo
 import { createRoot } from 'react-dom/client';
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
 import '../src/index.css';
@@ -13,6 +18,7 @@ import TournamentManager from '../src/components/admin/TournamentManager';
 import TournamentBracket from '../src/pages/TournamentBracket';
 import { prepararCartel } from '../src/utils/cartel';
 import TournamentRegistration from '../src/pages/TournamentRegistration';
+import { sembrarAmericano } from './sembrarAmericano';
 
 const params = new URLSearchParams(window.location.search);
 const vista = params.get('vista');
@@ -71,23 +77,59 @@ if (params.get('individual') === '1') {
     }));
   }
 }
+
+// ?americano=1 → torneo AMERICANO (src/utils/americano.js): cada jugador se
+// apunta solo y las parejas cambian en cada ronda. El torneo queda abierto,
+// sin parejas ni cuadro, y en el panel con sueltos de prueba
+// (sembrarAmericano.js): ?jugadores=9,8,5 dice cuántos en cada categoría, en
+// el orden de config.categories (sin él, 9 en la primera y 6 en la segunda),
+// y ?pistas=N, las pistas del torneo (2 si no). &rondas=1 → la primera
+// categoría ya tiene las rondas repartidas, con los resultados de las 3
+// primeras. En ?vista=cuadro va siempre con rondas y publicado.
+const americano = params.get('americano') === '1';
+if (americano) {
+  const t = window.__SIM_DATOS.tournaments[0];
+  const sembrado = sembrarAmericano(t, {
+    pistas: params.get('pistas'),
+    jugadores: params.get('jugadores'),
+    rondas: vista === 'cuadro' || params.get('rondas') === '1',
+    publicado: vista === 'cuadro',
+  });
+  t.status = sembrado.status;
+  t.config = sembrado.config;
+  // Los sueltos, solo en el panel: las páginas públicas no los pueden leer
+  // (la tabla no tiene SELECT para los jugadores), como en ?individual=1.
+  if (vista !== 'inscripcion' && vista !== 'cuadro') {
+    window.__SIM_DATOS.tournament_individual_registrations = sembrado.sueltos;
+  }
+  sembrado.avisos.forEach((a) => console.warn(`[simulador] ${a}`));
+}
 window.__sim.prepararCartel = prepararCartel; // para probar el cartel desde fuera
 const raiz = createRoot(document.getElementById('root'));
 
-if (vista === 'cuadro') {
+// Página pública del cuadro (la del americano también va en esa ruta).
+const pintarCuadro = (t) => raiz.render(
+  <MemoryRouter initialEntries={[`/torneos/${t.id}/cuadro`]}>
+    <Routes>
+      <Route path="/torneos/:id/cuadro" element={<TournamentBracket />} />
+      <Route path="/torneos/:id" element={<div style={{ padding: 24 }}>(inscripción)</div>} />
+      <Route path="/" element={<div style={{ padding: 24 }}>(inicio)</div>} />
+    </Routes>
+  </MemoryRouter>
+);
+
+if (vista === 'cuadro' && americano) {
+  // Sin cuadro.json: esa config machacaría la del americano, que ya va
+  // publicada (sembrarAmericano).
+  const t = window.__SIM_DATOS.tournaments[0];
+  if (aviso) t.config = { ...t.config, avisoPublico: aviso };
+  pintarCuadro(t);
+} else if (vista === 'cuadro') {
   fetch('/cuadro.json').then((r) => r.json()).then((config) => {
     const t = window.__SIM_DATOS.tournaments[0];
     t.config = { ...config, bracketPublished: true, ...(aviso ? { avisoPublico: aviso } : {}) };
     t.status = 'open';
-    raiz.render(
-      <MemoryRouter initialEntries={[`/torneos/${t.id}/cuadro`]}>
-        <Routes>
-          <Route path="/torneos/:id/cuadro" element={<TournamentBracket />} />
-          <Route path="/torneos/:id" element={<div style={{ padding: 24 }}>(inscripción)</div>} />
-          <Route path="/" element={<div style={{ padding: 24 }}>(inicio)</div>} />
-        </Routes>
-      </MemoryRouter>
-    );
+    pintarCuadro(t);
   });
 } else if (vista === 'inscripcion') {
   // Página PÚBLICA de inscripción con el torneo abierto y un cartel de prueba.
@@ -108,6 +150,9 @@ if (vista === 'cuadro') {
     </MemoryRouter>
   );
 } else {
+  // ?abrir=1 → entra directo al editor del torneo: el panel abre el último
+  // torneo que se abrió, que guarda en localStorage (y ahí se queda).
+  if (params.get('abrir') === '1') localStorage.setItem('adminActiveTournamentId', window.__SIM_DATOS.tournaments[0].id);
   raiz.render(
     <div className="dashboard-container" style={{ maxWidth: '1200px', margin: '0 auto', padding: '1rem' }}>
       <TournamentManager />

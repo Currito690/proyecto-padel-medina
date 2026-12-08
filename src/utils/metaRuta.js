@@ -38,6 +38,11 @@ export function metaDeRuta(pathname) {
   if (/^\/torneos\/[^/]+\/cuadro$/.test(pathname)) {
     return { titulo: 'Cuadro del torneo · Padel Medina', descripcion: 'Cuadro y resultados del torneo de pádel en Padel Medina, Medina Sidonia.', ruta: pathname };
   }
+  // El enlace del correo del americano: la canónica es la página del cuadro.
+  const americano = /^\/americano\/([^/]+)$/.exec(pathname);
+  if (americano) {
+    return { titulo: 'Americano · Padel Medina', descripcion: 'Rondas, horarios y clasificación del americano de pádel en Padel Medina, Medina Sidonia.', ruta: `/torneos/${americano[1]}/cuadro` };
+  }
   if (/^\/torneos\/[^/]+$/.test(pathname)) {
     return { titulo: 'Inscripción al torneo · Padel Medina', descripcion: 'Apúntate al torneo de pádel de Padel Medina en Medina Sidonia (Cádiz).', ruta: pathname };
   }
