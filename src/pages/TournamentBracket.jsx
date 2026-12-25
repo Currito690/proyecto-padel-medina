@@ -108,10 +108,23 @@ const displayTimeWithCourtNames = (timeStr, courtNames) => {
 };
 
 function MatchCard({ match, isCons, compact = false, courtNames }) {
+  // La hora sale en cuanto el partido la tiene, aunque no se sepan las parejas
+  // (misma regla que CuadroArbol).
+  const cabeceraHora = match.time && !match.p1?.isBye && !match.p2?.isBye ? (
+    <div style={{ padding: '0.3rem 0.65rem', backgroundColor: '#F8FAFC', borderBottom: '1px solid #F1F5F9' }}>
+      <span style={{ fontSize: '0.62rem', fontWeight: 700, color: '#64748B', letterSpacing: '0.02em' }}>
+        {displayTimeWithCourtNames(match.time, courtNames)}
+      </span>
+    </div>
+  ) : null;
+
   if (!match.p1 && !match.p2) {
     return (
-      <div style={{ backgroundColor: '#F8FAFC', border: '1.5px dashed #E2E8F0', borderRadius: '0.75rem', padding: '0.75rem', display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '64px' }}>
-        <span style={{ fontSize: '0.75rem', color: '#CBD5E1', fontWeight: 600 }}>Por definir</span>
+      <div style={{ backgroundColor: '#F8FAFC', border: '1.5px dashed #E2E8F0', borderRadius: '0.75rem', overflow: 'hidden', display: 'flex', flexDirection: 'column', minHeight: '64px' }}>
+        {cabeceraHora}
+        <div style={{ flex: 1, padding: '0.75rem', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          <span style={{ fontSize: '0.75rem', color: '#CBD5E1', fontWeight: 600 }}>Por definir</span>
+        </div>
       </div>
     );
   }
@@ -122,13 +135,7 @@ function MatchCard({ match, isCons, compact = false, courtNames }) {
 
   return (
     <div style={{ backgroundColor: 'white', border: '1.5px solid #E2E8F0', borderRadius: '0.75rem', overflow: 'hidden', boxShadow: '0 1px 4px rgba(0,0,0,0.05)' }}>
-      {match.time && !match.p1?.isBye && !match.p2?.isBye && (
-        <div style={{ padding: '0.3rem 0.65rem', backgroundColor: '#F8FAFC', borderBottom: '1px solid #F1F5F9' }}>
-          <span style={{ fontSize: '0.62rem', fontWeight: 700, color: '#64748B', letterSpacing: '0.02em' }}>
-            {displayTimeWithCourtNames(match.time, courtNames)}
-          </span>
-        </div>
-      )}
+      {cabeceraHora}
       {[{ player: match.p1, side: 0 }, { player: match.p2, side: 1 }].map(({ player, side }) => {
         // Sin ganador o con hueco vacío no hay ganador (evita undefined === undefined).
         const isWinner = !!match.winner && !!player && match.winner.id === player.id;

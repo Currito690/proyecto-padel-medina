@@ -117,7 +117,10 @@ function Carta({ m, esCons, courtNames, x, y }) {
   const colorGanador = esCons ? '#D97706' : '#16A34A';
   const fondoGanador = esCons ? '#FFFBEB' : '#F0FDF4';
   const vacio = !m.p1 && !m.p2;
-  const conHora = m.time && esReal(m.p1) && esReal(m.p2);
+  // La hora sale en cuanto el partido la tiene, aunque falte por saber una
+  // pareja o las dos: los jugadores quieren ver ya a qué hora sería el
+  // siguiente (25/12/2026: los cuartos con hora puesta salían «Esperando rival»).
+  const conHora = !!m.time && !m.p1?.isBye && !m.p2?.isBye;
   return (
     <div style={{ position: 'absolute', left: x, top: y + ALTO_TITULO, width: ANCHO_CARTA, height: ALTO_CARTA, boxSizing: 'border-box', backgroundColor: 'white', border: `1.5px ${vacio ? 'dashed' : 'solid'} ${vacio ? '#E2E8F0' : '#CBD5E1'}`, borderRadius: 10, overflow: 'hidden', boxShadow: vacio ? 'none' : '0 1px 3px rgba(15,23,42,0.08)', display: 'flex', flexDirection: 'column' }}>
       <div style={{ height: 22, padding: '0 8px', display: 'flex', alignItems: 'center', backgroundColor: '#F8FAFC', borderBottom: '1px solid #F1F5F9', fontSize: 10, fontWeight: 700, color: conHora ? '#64748B' : '#CBD5E1', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', letterSpacing: '0.02em' }}>
