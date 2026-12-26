@@ -3357,7 +3357,7 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
       // la consolación: si ya había un loser viejo (admin corrige resultado),
       // se sustituye por el nuevo en lugar de añadir uno duplicado.
       if (winner && !match.isRR) {
-        syncConsOnMainWinner(cat, match, match.winner, winner);
+        syncConsOnMainWinner(cat, match, match.winner, winner, nextRounds);
       }
     }
   };
@@ -3588,6 +3588,41 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
     }
   };
 
+  // Un partido de consolación contra un BYE no se juega: suelta su hora y la
+  // pista queda libre. Las puestas a mano se quedaban y, como ahí no sale el
+  // lápiz, la casilla seguía ocupada sin forma de quitarla (26/12/2026). Se
+  // guarda en `horaSoltada` por si el admin corrige el resultado y el partido
+  // vuelve a jugarse (recuperarHorasMut).
+  const soltarHoraMut = (m) => {
+    if (m.time && m.timeManual) m.horaSoltada = m.time;
+    m.time = null;
+    m.timeManual = false;
+  };
+
+  // Partidos que se habían quedado sin rival y vuelven a tenerlo: recuperan la
+  // hora que les puso el admin, salvo que ya la tenga otro partido.
+  // `mainCat`: el principal de esta categoría con el resultado recién metido.
+  const recuperarHorasMut = (catCons, cat, mainCat) => {
+    const vuelven = catCons.flat().filter(m => m.horaSoltada && !m.p1?.isBye && !m.p2?.isBye);
+    if (vuelven.length === 0) return;
+    const durDe = (c) => parseInt(tConfig.matchDurationByCategory?.[c], 10) || 60;
+    const agenda = agendaDeCuadros(crearParrilla(tConfig), externalIntervals,
+      [{ obj: { ...rounds, [cat]: mainCat }, cons: false }, { obj: { ...consRounds, [cat]: catCons }, cons: true }], durDe);
+    vuelven.forEach(m => {
+      const hora = m.horaSoltada;
+      delete m.horaSoltada;
+      if (m.time) return; // ya le han puesto otra
+      const t = parsearTiempo(hora);
+      const ini = t ? aMinutos(t.hora) : 0;
+      if (t && pistaLibre(agenda, t.dia, t.pista, ini, ini + durDe(cat))) {
+        m.time = hora;
+        m.timeManual = true;
+      } else {
+        toast(`Consolación ${cat}: vuelve a jugarse ${m.p1?.name || '?'} vs ${m.p2?.name || '?'}, pero su hora (${displayTime(hora)}) ya está ocupada. Ponle otra con el lápiz.`, 'error', 9000);
+      }
+    });
+  };
+
   // El partido de cons R0 se queda sin nadie (BYE vs BYE): mete un BYE en su
   // asiento de R1 y, si el rival de R1 ya es real, pásalo directo. Si aún no
   // ha llegado, advanceWinnerMut lo pasará al verse contra un BYE.
@@ -3596,7 +3631,7 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
     if (!r1) return;
     const seat = m.matchIndex % 2 === 0 ? 'p1' : 'p2';
     r1[seat] = { id: `cons-bye-released-r1-${Date.now()}-${m.matchIndex}`, name: '---', isBye: true, ...(sourceMain ? { sourceMain } : {}) };
-    if (!r1.timeManual) r1.time = null;
+    soltarHoraMut(r1);
     const rival = seat === 'p1' ? r1.p2 : r1.p1;
     if (isRealPair(rival)) advanceWinnerMut(next, 1, r1.matchIndex, rival);
   };
@@ -3669,6 +3704,7 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
         // corrige el resultado y el perdedor sí tiene que entrar
         // (pushLoserToConsPure deshace el bye).
         m[side] = { id: `cons-bye-released-${Date.now()}-${m.matchIndex}`, name: '---', isBye: true, ...(sourceMain ? { sourceMain } : {}) };
+        soltarHoraMut(m);
         // Rival real → pasa directo. Rival BYE (placeholder-vs-BYE, o el 2º
         // de un placeholder-vs-placeholder) → el partido queda vacío y el
         // BYE sube a R1. Si el rival es otro placeholder, se queda a la
@@ -3714,6 +3750,7 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
           // posterior pueda deshacer el bye (pushLoserToConsPure PASS 1b).
           const link = m[side].sourceMain;
           m[side] = { id: `cons-bye-released-${Date.now()}-${m.matchIndex}`, name: '---', isBye: true, ...(link ? { sourceMain: link } : {}) };
+          soltarHoraMut(m);
           const other = side === 'p1' ? m.p2 : m.p1;
           if (isRealPair(other)) advanceWinnerMut(next, 0, m.matchIndex, other);
           else if (other?.isBye) byeOutConsR0Mut(next, m, link);
@@ -3721,10 +3758,14 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
       });
       return { ...prev, [cat]: next };
     });
-    toast(`✓ ${pending.length} hueco${pending.length === 1 ? '' : 's'} resuelto${pending.length === 1 ? '' : 's'}: las parejas que esperaban pasan a la siguiente ronda.`, 'success');
+    // Horas que se quedan libres: la de cada partido y, si no había ninguna
+    // pareja esperando, la del siguiente (le llega un BYE).
+    const libres = [...new Set(pending.flatMap(m => [m, [m.p1, m.p2].some(isRealPair) ? null : catCons[1]?.[Math.floor(m.matchIndex / 2)]])
+      .map(m => m?.time).filter(Boolean))].map(displayTime);
+    toast(`✓ ${pending.length} hueco${pending.length === 1 ? '' : 's'} resuelto${pending.length === 1 ? '' : 's'}: las parejas que esperaban pasan a la siguiente ronda.${libres.length ? ` Queda libre: ${libres.join(', ')}.` : ''}`, 'success', libres.length ? 9000 : undefined);
   };
 
-  const syncConsOnMainWinner = (cat, match, oldWinner, newWinner) => {
+  const syncConsOnMainWinner = (cat, match, oldWinner, newWinner, mainCat) => {
     if (!match.p1 || !match.p2 || match.p1.isBye || match.p2.isBye) return;
     if (!newWinner) return;
 
@@ -3775,7 +3816,10 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
         toast(`No hay hueco en consolación para ${newLoser.name}. Revisa el cuadro de consolación.`, 'error');
       }
     }
-    if (updated) setConsRounds(prev => ({ ...prev, [cat]: updated }));
+    if (updated) {
+      recuperarHorasMut(updated, cat, mainCat);
+      setConsRounds(prev => ({ ...prev, [cat]: updated }));
+    }
     // 3) El nuevo perdedor no es elegible (ya jugó R0): el placeholder
     //    vinculado a este match (el original, o el que acaba de reponer el
     //    swap) no se va a llenar nunca → lo liberamos como BYE conservando
@@ -3783,6 +3827,15 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
     //    vuelve a corregir) y el rival que esperaba avanza. Los updaters se
     //    encadenan en orden, así que este ve ya el estado del swap.
     if (!newEligible && match.round === 1 && !hasPrelim) {
+      // Avisa de la hora que se queda libre: la del partido que esperaba a
+      // este perdedor o, si enfrente había un BYE, la del siguiente.
+      const base = updated || catCons;
+      const m0 = base[0].find(m => [m.p1, m.p2].some(p => p?.isPlaceholder && p.sourceMain?.round === match.round && p.sourceMain.matchIndex === match.matchIndex));
+      const m1 = m0?.p1?.isBye || m0?.p2?.isBye ? base[1]?.[Math.floor(m0.matchIndex / 2)] : null;
+      [m0, m1].filter(m => m?.time).forEach(m => {
+        const pasa = [m.p1, m.p2].find(isRealPair);
+        toast(`Consolación ${cat}: ${pasa ? `${pasa.name} se quedan sin rival y pasan directos` : 'un partido se queda sin rival y no se juega'}. Queda libre ${displayTime(m.time)}.`, 'info', 9000);
+      });
       releaseConsPlaceholderAsBye(cat, sourceMain);
     }
   };
@@ -3823,7 +3876,7 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
       //   · Perdedor de R1  → solo si su oponente de R0 era BYE (él no jugó R0).
       // Si el admin corrige el resultado, el helper también swap el loser
       // viejo por el nuevo en la consolación, en lugar de añadir uno nuevo.
-      syncConsOnMainWinner(cat, match, match.winner, participant);
+      syncConsOnMainWinner(cat, match, match.winner, participant, nextRounds);
     }
   };
 
@@ -3877,11 +3930,12 @@ const TournamentEditor = ({ tournamentKey, onBack }) => {
     cur.p2 = { id: `moved-${cur.id}-p2`, name: '↗ Movido a siguiente ronda', isBye: true };
     cur.winner = null;
     cur.score = null;
-    if (!cur.timeManual) cur.time = null;
+    cur.time = null;
+    cur.timeManual = false;
     cur.movedUp = true;
 
     setConsRounds(prev => ({ ...prev, [cat]: nextRounds }));
-    toast('Partido movido a la siguiente ronda');
+    toast(`Partido movido a la siguiente ronda.${match.time ? ` Queda libre ${displayTime(match.time)}.` : ''}`);
   };
 
 
